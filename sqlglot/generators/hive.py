@@ -169,6 +169,27 @@ def _array_sort_sql(self: HiveGenerator, expression: exp.ArraySort) -> str:
     return self.func("SORT_ARRAY", expression.this)
 
 
+# Hive's TRUNC(date, format) only accepts year, quarter and month formats; it returns NULL for others
+HIVE_TRUNC_UNITS = {"YEAR", "YYYY", "YY", "QUARTER", "Q", "MONTH", "MON", "MM"}
+
+
+def _date_trunc_sql(self: HiveGenerator, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
+    unit = weekstart_unit_to_str(self, expression)
+    name = unit.name.upper() if isinstance(unit, exp.Literal) else ""
+    this = expression.this
+    if name in ("DAY", "DD"):
+        return self.func("TO_DATE", this)
+    if name == "WEEK":
+        # Hive has no week truncation: NEXT_DAY(x, 'MO') is the first Monday after x,
+        # so the Monday on or before x is seven days earlier
+        return self.func(
+            "DATE_SUB", self.func("NEXT_DAY", this, exp.Literal.string("MO")), exp.Literal.number(7)
+        )
+    if name not in HIVE_TRUNC_UNITS:
+        self.unsupported(f"Hive TRUNC does not support the {name or 'given'} unit")
+    return self.func("TRUNC", this, unit)
+
+
 def _str_to_unix_sql(self: HiveGenerator, expression: exp.StrToUnix) -> str:
     return self.func("UNIX_TIMESTAMP", expression.this, time_format("hive")(self, expression))
 
@@ -359,9 +380,8 @@ class HiveGenerator(generator.Generator):
         exp.TimeStrToDate: rename_func("TO_DATE"),
         exp.TimeStrToTime: timestrtotime_sql,
         exp.TimeStrToUnix: rename_func("UNIX_TIMESTAMP"),
-        exp.TimestampTrunc: lambda self, e: self.func(
-            "TRUNC", e.this, weekstart_unit_to_str(self, e)
-        ),
+        exp.DateTrunc: _date_trunc_sql,
+        exp.TimestampTrunc: _date_trunc_sql,
         exp.TimeToUnix: rename_func("UNIX_TIMESTAMP"),
         exp.ToBase64: rename_func("BASE64"),
         exp.TsOrDiToDi: lambda self, e: (
