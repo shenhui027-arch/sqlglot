@@ -1011,6 +1011,13 @@ class TestPresto(Validator):
         self.validate_all("INTERVAL '1 day'", write={"trino": "INTERVAL '1' DAY"})
         self.validate_all("(5 * INTERVAL '7' DAY)", read={"": "INTERVAL '5' WEEK"})
         self.validate_all("(5 * INTERVAL '7' DAY)", read={"": "INTERVAL '5' WEEKS"})
+        self.validate_all("(5 * INTERVAL '3' MONTH)", read={"": "INTERVAL '5' QUARTER"})
+        self.validate_all("(5 * INTERVAL '3' MONTH)", read={"": "INTERVAL '5' QUARTERS"})
+        self.validate_all(
+            "SELECT d + (1 * INTERVAL '3' MONTH)",
+            read={"postgres": "SELECT d + INTERVAL '1' QUARTER"},
+            write={"trino": "SELECT d + (1 * INTERVAL '3' MONTH)"},
+        )
         self.validate_identity("SELECT INTERVAL 'x) ; SELECT 1; --' WEEK")
         self.validate_all(
             "SELECT SUBSTR(a, 1, 3), SUBSTR(a, LENGTH(a) - (3 - 1))",
