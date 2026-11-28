@@ -962,6 +962,7 @@ class TestHive(Validator):
                     exp.DateTrunc(this=exp.column("d"), unit=exp.Literal.string(unit)).sql("hive"),
                     hive,
                 )
+                self.validate_identity(hive)
         self.validate_identity("TRUNC(d, 'MM')")
         self.validate_identity("TRUNC(d, 'Q')", "TRUNC(d, 'QUARTER')")
 
