@@ -181,9 +181,11 @@ def _date_trunc_sql(self: HiveGenerator, expression: exp.DateTrunc | exp.Timesta
         return self.func("TO_DATE", this)
     if name == "WEEK":
         # Hive has no week truncation: NEXT_DAY(x, 'MO') is the first Monday after x,
-        # so the Monday on or before x is seven days earlier
+        # so the Monday on or before x is seven days earlier. DATE_ADD(..., -7) round-trips unchanged.
         return self.func(
-            "DATE_SUB", self.func("NEXT_DAY", this, exp.Literal.string("MO")), exp.Literal.number(7)
+            "DATE_ADD",
+            self.func("NEXT_DAY", this, exp.Literal.string("MO")),
+            exp.Literal.number(-7),
         )
     if name not in HIVE_TRUNC_UNITS:
         self.unsupported(f"Hive TRUNC does not support the {name or 'given'} unit")
