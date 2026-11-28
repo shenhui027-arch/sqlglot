@@ -434,6 +434,21 @@ class HiveGenerator(generator.Generator):
 
     IGNORE_NULLS_FUNCS: t.ClassVar = (exp.First, exp.Last, exp.FirstValue, exp.LastValue)
 
+    def interval_sql(self, expression: exp.Interval) -> str:
+        this = expression.this
+        # Hive / Spark intervals have no QUARTER unit: an integer number of quarters becomes 3x months
+        if (
+            expression.text("unit").upper().startswith("QUARTER")
+            and this
+            and this.is_string
+            and this.name.strip().lstrip("-").isdigit()
+        ):
+            months = int(this.name.strip()) * 3
+            return super().interval_sql(
+                exp.Interval(this=exp.Literal.string(str(months)), unit=exp.var("MONTH"))
+            )
+        return super().interval_sql(expression)
+
     def dateadd_sql(self, expression: exp.DateAdd | exp.DateSub) -> str:
         if expression.text("unit").upper() in ("HOUR", "MINUTE", "SECOND"):
             this: exp.Expr = exp.cast(expression.this, exp.DType.TIMESTAMP, dialect=self.dialect)

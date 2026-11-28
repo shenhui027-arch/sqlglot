@@ -1,4 +1,4 @@
-from sqlglot import UnsupportedError, exp
+from sqlglot import UnsupportedError, exp, transpile
 from tests.dialects.test_dialect import Validator
 
 
@@ -963,6 +963,12 @@ class TestHive(Validator):
                     hive,
                 )
                 self.validate_identity(hive)
+        for dialect in ("hive", "spark", "databricks"):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(
+                    transpile("SELECT d + INTERVAL '2' QUARTER", read="postgres", write=dialect)[0],
+                    "SELECT d + INTERVAL '6' MONTH",
+                )
         self.validate_identity("TRUNC(d, 'MM')")
         self.validate_identity("TRUNC(d, 'Q')", "TRUNC(d, 'QUARTER')")
 
