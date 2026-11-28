@@ -690,11 +690,20 @@ class PrestoGenerator(generator.Generator):
 
     def interval_sql(self, expression: exp.Interval) -> str:
         this = expression.this
-        if this and expression.text("unit").upper().startswith("WEEK"):
+        unit = expression.text("unit").upper()
+        # Presto / Trino intervals have no WEEK or QUARTER unit: express them as multiples of 7 days / 3 months
+        span = (
+            "'7' DAY"
+            if unit.startswith("WEEK")
+            else "'3' MONTH"
+            if unit.startswith("QUARTER")
+            else None
+        )
+        if this and span:
             if not this.is_string:
-                return f"({self.sql(this)} * INTERVAL '7' DAY)"
+                return f"({self.sql(this)} * INTERVAL {span})"
             if is_float(this.name):
-                return f"({this.name} * INTERVAL '7' DAY)"
+                return f"({this.name} * INTERVAL {span})"
         return super().interval_sql(expression)
 
     def transaction_sql(self, expression: exp.Transaction) -> str:
