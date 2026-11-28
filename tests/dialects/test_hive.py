@@ -1,5 +1,5 @@
-from tests.dialects.test_dialect import Validator
 from sqlglot import UnsupportedError, exp
+from tests.dialects.test_dialect import Validator
 
 
 class TestHive(Validator):
@@ -945,6 +945,25 @@ class TestHive(Validator):
                 "presto": "SELECT DATE_TRUNC('MONTH', TRY_CAST(ds AS TIMESTAMP))",
             },
         )
+
+        # Hive TRUNC only accepts year / quarter / month formats and has no DATE_TRUNC function
+        for unit, hive in (
+            ("year", "TRUNC(d, 'YEAR')"),
+            ("quarter", "TRUNC(d, 'QUARTER')"),
+            ("month", "TRUNC(d, 'MONTH')"),
+            ("week", "DATE_SUB(NEXT_DAY(d, 'MO'), 7)"),
+            ("day", "TO_DATE(d)"),
+        ):
+            with self.subTest(unit=unit):
+                self.validate_all(
+                    f"SELECT {hive}", read={"postgres": f"SELECT DATE_TRUNC('{unit}', d)"}
+                )
+                self.assertEqual(
+                    exp.DateTrunc(this=exp.column("d"), unit=exp.Literal.string(unit)).sql("hive"),
+                    hive,
+                )
+        self.validate_identity("TRUNC(d, 'MM')")
+        self.validate_identity("TRUNC(d, 'Q')", "TRUNC(d, 'QUARTER')")
 
         # Hive TRUNC is date-only, should parse to TimestampTrunc (not numeric Trunc)
         self.validate_identity("TRUNC(date_col, 'MM')").assert_is(exp.TimestampTrunc)
