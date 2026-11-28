@@ -951,7 +951,7 @@ class TestHive(Validator):
             ("year", "TRUNC(d, 'YEAR')"),
             ("quarter", "TRUNC(d, 'QUARTER')"),
             ("month", "TRUNC(d, 'MONTH')"),
-            ("week", "DATE_SUB(NEXT_DAY(d, 'MO'), 7)"),
+            ("week", "DATE_ADD(NEXT_DAY(d, 'MO'), -7)"),
             ("day", "TO_DATE(d)"),
         ):
             with self.subTest(unit=unit):
