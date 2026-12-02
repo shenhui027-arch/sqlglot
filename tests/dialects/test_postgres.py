@@ -2855,6 +2855,83 @@ CROSS JOIN JSON_ARRAY_ELEMENTS(CAST(JSON_EXTRACT_PATH(tbox, 'boxes') AS JSON)) A
         is_not_null.assert_is(exp.Is)
         self.assertTrue(is_not_null.args.get("negate"))
 
+    def test_is_not_null_round_trips_in_normalizing_dialects(self):
+        # Dialects that read `x IS NOT NULL` as `NOT x IS NULL` must also write the preserved
+        # Postgres form that way, otherwise the transpiled SQL changes when parsed back
+        self.validate_all(
+            "SELECT a FROM t WHERE a IS NOT NULL",
+            write={
+                "postgres": "SELECT a FROM t WHERE a IS NOT NULL",
+                "": "SELECT a FROM t WHERE NOT a IS NULL",
+                "bigquery": "SELECT a FROM t WHERE NOT a IS NULL",
+                "clickhouse": "SELECT a FROM t WHERE NOT (a IS NULL)",
+                "databricks": "SELECT a FROM t WHERE NOT a IS NULL",
+                "doris": "SELECT a FROM t WHERE NOT a IS NULL",
+                "duckdb": "SELECT a FROM t WHERE NOT a IS NULL",
+                "hive": "SELECT a FROM t WHERE NOT a IS NULL",
+                "mysql": "SELECT a FROM t WHERE NOT a IS NULL",
+                "oracle": "SELECT a FROM t WHERE NOT a IS NULL",
+                "presto": "SELECT a FROM t WHERE NOT a IS NULL",
+                "redshift": "SELECT a FROM t WHERE NOT a IS NULL",
+                "snowflake": "SELECT a FROM t WHERE NOT a IS NULL",
+                "spark": "SELECT a FROM t WHERE NOT a IS NULL",
+                "starrocks": "SELECT a FROM t WHERE NOT a IS NULL",
+                "trino": "SELECT a FROM t WHERE NOT a IS NULL",
+                "tsql": "SELECT a FROM t WHERE NOT a IS NULL",
+            },
+        )
+        self.validate_all(
+            "SELECT CASE WHEN a IS NOT NULL THEN 1 ELSE 0 END FROM t",
+            write={
+                "postgres": "SELECT CASE WHEN a IS NOT NULL THEN 1 ELSE 0 END FROM t",
+                "clickhouse": "SELECT CASE WHEN NOT (a IS NULL) THEN 1 ELSE 0 END FROM t",
+                "mysql": "SELECT CASE WHEN NOT a IS NULL THEN 1 ELSE 0 END FROM t",
+                "starrocks": "SELECT CASE WHEN NOT a IS NULL THEN 1 ELSE 0 END FROM t",
+                "trino": "SELECT CASE WHEN NOT a IS NULL THEN 1 ELSE 0 END FROM t",
+            },
+        )
+
+        dialects = (
+            "",
+            "athena",
+            "bigquery",
+            "clickhouse",
+            "databricks",
+            "doris",
+            "duckdb",
+            "hive",
+            "materialize",
+            "mysql",
+            "oracle",
+            "presto",
+            "redshift",
+            "risingwave",
+            "snowflake",
+            "spark",
+            "spark2",
+            "sqlite",
+            "starrocks",
+            "teradata",
+            "trino",
+            "tsql",
+        )
+        for sql in (
+            "SELECT a FROM t WHERE a IS NOT NULL",
+            "SELECT a FROM t WHERE a IS NOT NULL AND b IS NULL",
+            "SELECT CASE WHEN a IS NOT NULL THEN 1 ELSE 0 END FROM t",
+            "SELECT a IS NOT NULL AS f FROM t",
+            "SELECT a FROM t WHERE NOT a IS NOT NULL",
+            "SELECT a FROM t WHERE b = (a IS NOT NULL)",
+            "SELECT a FROM t WHERE a NOTNULL",
+            "SELECT COUNT(*) FILTER(WHERE a IS NOT NULL) FROM t",
+            "SELECT a FROM t WHERE a IS NOT NULL /* comment */",
+        ):
+            expression = self.parse_one(sql)
+            for dialect in dialects:
+                with self.subTest(f"{sql} -> {dialect or 'sqlglot'}"):
+                    generated = expression.sql(dialect)
+                    self.assertEqual(parse_one(generated, read=dialect).sql(dialect), generated)
+
     def test_date_interval_timestamp(self):
         for sql in (
             "DATE '2024-01-01' + INTERVAL '1 day'",

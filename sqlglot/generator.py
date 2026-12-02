@@ -4911,6 +4911,15 @@ class Generator:
         if not self.IS_BOOL_ALLOWED and isinstance(expression.expression, exp.Boolean):
             positive = bool(expression.expression.this) != bool(negate)
             return self.sql(expression.this if positive else exp.not_(expression.this))
+        if (
+            negate
+            and self.dialect.NORMALIZE_NOT_NULL
+            and isinstance(expression.expression, exp.Null)
+        ):
+            # The parser of a dialect that normalizes `x IS NOT NULL` reads it back as
+            # `NOT x IS NULL`, so generate that form, otherwise the output doesn't round-trip
+            is_null = exp.Is(this=expression.this.copy(), expression=expression.expression.copy())
+            return self.sql(exp.Not(this=is_null))
         return self.binary(expression, "IS NOT" if negate else "IS")
 
     def _like_sql(

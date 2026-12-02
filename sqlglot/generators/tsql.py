@@ -487,7 +487,7 @@ class TSQLGenerator(generator.Generator):
         negate = expression.args.get("negate")
         if isinstance(expression.expression, exp.Boolean):
             return self.binary(expression, "<>" if negate else "=")
-        return self.binary(expression, "IS NOT" if negate else "IS")
+        return super().is_sql(expression)
 
     def createable_sql(self, expression: exp.Create, locations: defaultdict) -> str:
         sql = self.sql(expression, "this")
