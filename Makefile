@@ -6,6 +6,8 @@ else
     PIP := pip
 endif
 
+# Developers edit in place. CI installs the wheel and verifies it outside the source tree.
+DEV_INSTALL_FLAGS ?= -e
 SO_BACKUP := /tmp/sqlglot_so_backup
 FIND_SO := find sqlglot \( -name "*.so" -o -name "*.pyd" \)
 NPROC := $(shell python -c "import os; print(os.cpu_count() or 1)")
@@ -29,7 +31,7 @@ install-dev:
 		$(MAKE) -C sqlglot-integration-tests install; \
 	fi
 	$(PIP) uninstall $(if $(UV),,-y) sqlglotc 2>/dev/null || true
-	$(PIP) install -e ".[dev]"
+	$(PIP) install $(DEV_INSTALL_FLAGS) ".[dev]"
 	@if ! command -v gh >/dev/null 2>&1; then \
 		echo ""; \
 		echo "gh (GitHub CLI) is not installed. It is needed to auto-create PRs for integration tests."; \
@@ -120,6 +122,12 @@ unit: hidec
 	trap '$(MAKE) showc' EXIT; SKIP_INTEGRATION=1 python -m unittest
 
 testc: install-devc
+	@if [ "$(PY_GE_310)" = "1" ]; then \
+		test -s .sqlglotc-build.log || exit 1; \
+		if grep -iE '(^|[[:space:]])[[:alnum:]_]*(warning|error):' .sqlglotc-build.log; then \
+			exit 1; \
+		fi; \
+	fi
 	python -m unittest
 
 unitc: install-devc

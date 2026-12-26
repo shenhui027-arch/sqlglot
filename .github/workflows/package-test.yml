@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   run-checks:
     runs-on: ubuntu-22.04
@@ -67,7 +72,8 @@ jobs:
       run: |
         source ./.venv/bin/activate
         python -m pip install --upgrade pip
-        make install-dev
+        make install-dev DEV_INSTALL_FLAGS=
+        python -I -c "import sqlglot; print(sqlglot.__version__); sqlglot.parse_one('SELECT 1')"
     - name: Run tests and linter checks
       run: |
         source ./.venv/bin/activate
