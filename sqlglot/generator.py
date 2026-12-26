@@ -2917,18 +2917,17 @@ class Generator:
         this = self.sql(expression, "this")
         join_sql, from_sql = self._update_from_joins_sql(expression)
         set_sql = self.expressions(expression, flat=True)
-        where_sql = self.sql(expression, "where")
         returning = self.sql(expression, "returning")
-        order = self.sql(expression, "order")
-        limit = self.sql(expression, "limit")
+        clauses = [f"UPDATE{hint}{alternative} {this}", join_sql, f" SET {set_sql}"]
+        if not self.RETURNING_END:
+            clauses.append(returning)
+        clauses.extend((from_sql, self.sql(expression, "where")))
         if self.RETURNING_END:
-            expression_sql = f"{from_sql}{where_sql}{returning}"
-        else:
-            expression_sql = f"{returning}{from_sql}{where_sql}"
-        options = self.expressions(expression, key="options")
-        options = f" OPTION({options})" if options else ""
-        sql = f"UPDATE{hint}{alternative} {this}{join_sql} SET {set_sql}{expression_sql}{order}{limit}{options}"
-        return self.prepend_ctes(expression, sql)
+            clauses.append(returning)
+        clauses.extend((self.sql(expression, "order"), self.sql(expression, "limit")))
+        if options := self.expressions(expression, key="options"):
+            clauses.append(f" OPTION({options})")
+        return self.prepend_ctes(expression, "".join(clauses))
 
     def values_sql(self, expression: exp.Values, values_as_table: bool = True) -> str:
         values_as_table = values_as_table and self.VALUES_AS_TABLE

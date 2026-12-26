@@ -1390,6 +1390,24 @@ FOR JSON
             write={"tsql": "CASE WHEN (1 = 1) THEN 'y' WHEN (1 = 0) THEN 'n' ELSE NULL END"},
         )
 
+    def test_create_if_not_exists_quoted_names(self):
+        for sql, result in (
+            (
+                """CREATE SCHEMA IF NOT EXISTS "O'Neil" """,
+                "IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'O''Neil') EXEC('CREATE SCHEMA [O''Neil]')",
+            ),
+            (
+                """CREATE TABLE IF NOT EXISTS "A's"."O'Neil" (a INT)""",
+                "IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'O''Neil' AND TABLE_SCHEMA = 'A''s') EXEC('CREATE TABLE [A''s].[O''Neil] (a INTEGER)')",
+            ),
+            (
+                """CREATE INDEX IF NOT EXISTS "i'd" ON "t'b" (a)""",
+                "IF NOT EXISTS (SELECT * FROM sys.indexes WHERE object_id = OBJECT_ID('[t''b]') AND name = 'i''d') EXEC('CREATE INDEX [i''d] ON [t''b](a)')",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(parse_one(sql).sql(dialect="tsql"), result)
+
     def test_ddl(self):
         for colstore in ("NONCLUSTERED COLUMNSTORE", "CLUSTERED COLUMNSTORE"):
             self.validate_identity(f"CREATE {colstore} INDEX index_name ON foo.bar")
@@ -1535,7 +1553,7 @@ WHERE
             },
         )
         self.validate_all(
-            "IF NOT EXISTS (SELECT * FROM sys.indexes WHERE object_id = object_id('db.tbl') AND name = 'idx') EXEC('CREATE INDEX idx ON db.tbl')",
+            "IF NOT EXISTS (SELECT * FROM sys.indexes WHERE object_id = OBJECT_ID('db.tbl') AND name = 'idx') EXEC('CREATE INDEX idx ON db.tbl')",
             read={
                 "": "CREATE INDEX IF NOT EXISTS idx ON db.tbl",
             },

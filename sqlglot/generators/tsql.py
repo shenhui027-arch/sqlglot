@@ -587,24 +587,35 @@ class TSQLGenerator(generator.Generator):
         else:
             sql = super().create_sql(expression)
 
-        if exists:
-            identifier = self.sql(exp.Literal.string(exp.table_name(table) if table else ""))
-            sql_with_ctes = self.prepend_ctes(expression, sql)
-            sql_literal = self.sql(exp.Literal.string(sql_with_ctes))
+        if exists and kind in ("SCHEMA", "TABLE", "INDEX"):
+            if table is None:
+                raise ValueError(f"Expected a relation for CREATE {kind} IF NOT EXISTS")
+
             if kind == "SCHEMA":
-                return f"""IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = {identifier}) EXEC({sql_literal})"""
+                catalog = "INFORMATION_SCHEMA.SCHEMATA"
+                condition = exp.and_(
+                    exp.column("SCHEMA_NAME").eq(table.db or table.name),
+                    exp.column("CATALOG_NAME").eq(table.catalog) if table.catalog else None,
+                )
             elif kind == "TABLE":
-                assert table
-                where = exp.and_(
+                catalog = "INFORMATION_SCHEMA.TABLES"
+                condition = exp.and_(
                     exp.column("TABLE_NAME").eq(table.name),
                     exp.column("TABLE_SCHEMA").eq(table.db) if table.db else None,
                     exp.column("TABLE_CATALOG").eq(table.catalog) if table.catalog else None,
                 )
-                return f"""IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE {where}) EXEC({sql_literal})"""
-            elif kind == "INDEX":
-                index = self.sql(exp.Literal.string(expression.this.text("this")))
-                return f"""IF NOT EXISTS (SELECT * FROM sys.indexes WHERE object_id = object_id({identifier}) AND name = {index}) EXEC({sql_literal})"""
-        elif expression.args.get("replace"):
+            else:
+                catalog = "sys.indexes"
+                identifier = exp.Literal.string(exp.table_name(table, dialect=self.dialect))
+                condition = exp.and_(
+                    exp.column("object_id").eq(exp.ObjectId(this=identifier)),
+                    exp.column("name").eq(expression.this.text("this")),
+                )
+
+            check = exp.select("*").from_(catalog).where(condition)
+            sql_literal = exp.Literal.string(self.prepend_ctes(expression, sql))
+            return f"IF NOT EXISTS ({self.sql(check)}) EXEC({self.sql(sql_literal)})"
+        if not exists and expression.args.get("replace"):
             sql = sql.replace("CREATE OR REPLACE ", "CREATE OR ALTER ", 1)
 
         return self.prepend_ctes(expression, sql)

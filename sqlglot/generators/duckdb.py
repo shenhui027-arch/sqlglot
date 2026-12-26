@@ -2182,11 +2182,11 @@ class DuckDBGenerator(generator.Generator):
 
     # Template for RANDSTR transpilation - placeholders get replaced with actual parameters
     RANDSTR_TEMPLATE: t.ClassVar[exp.Expr] = exp.maybe_parse(
-        f"""
+        """
         SELECT LISTAGG(
             SUBSTRING(
-                '{RANDSTR_CHAR_POOL}',
-                1 + CAST(FLOOR(random_value * 62) AS INT),
+                :alphabet,
+                1 + CAST(FLOOR(random_value * :alphabet_size) AS INT),
                 1
             ),
             ''
@@ -2639,7 +2639,12 @@ class DuckDBGenerator(generator.Generator):
             # No generator specified, use default seed (arbitrary but deterministic)
             seed_value = exp.Literal.number(RANDSTR_SEED)
 
-        replacements = {"seed": seed_value, "length": length}
+        replacements = {
+            "seed": seed_value,
+            "length": length,
+            "alphabet": exp.Literal.string(RANDSTR_CHAR_POOL),
+            "alphabet_size": exp.Literal.number(len(RANDSTR_CHAR_POOL)),
+        }
         return f"({self.sql(exp.replace_placeholders(self.RANDSTR_TEMPLATE, **replacements))})"
 
     @unsupported_args("finish")

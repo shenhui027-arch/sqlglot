@@ -186,14 +186,8 @@ class TeradataGenerator(generator.Generator):
 
     # FROM before SET in Teradata UPDATE syntax
     # https://docs.teradata.com/r/Enterprise_IntelliFlex_VMware/Teradata-VantageTM-SQL-Data-Manipulation-Language-17.20/Statement-Syntax/UPDATE/UPDATE-Syntax-Basic-Form-FROM-Clause
-    def update_sql(self, expression: exp.Update) -> str:
-        self._warn_unsupported_arg(expression, "alternative")
-        this = self.sql(expression, "this")
-        from_sql = self.sql(expression, "from_")
-        set_sql = self.expressions(expression, flat=True)
-        where_sql = self.sql(expression, "where")
-        sql = f"UPDATE {this}{from_sql} SET {set_sql}{where_sql}"
-        return self.prepend_ctes(expression, sql)
+    def _update_from_joins_sql(self, expression: exp.Update) -> tuple[str, str]:
+        return self.sql(expression, "from_"), ""
 
     def rangen_sql(self, expression: exp.RangeN) -> str:
         this = self.sql(expression, "this")
