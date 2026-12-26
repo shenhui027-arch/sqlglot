@@ -74,6 +74,27 @@ jobs:
         python -m pip install --upgrade pip
         make install-dev DEV_INSTALL_FLAGS=
         python -I -c "import sqlglot; print(sqlglot.__version__); sqlglot.parse_one('SELECT 1')"
+    - name: Check the upstream tag and installed fork version
+      if: github.ref == 'refs/heads/avelis-v30.41.0'
+      run: |
+        source ./.venv/bin/activate
+        test "$(git rev-parse refs/tags/v30.41.0)" = "b967a18dfc29786c331e213fef24ef124690e51a"
+        git merge-base --is-ancestor refs/tags/v30.41.0 HEAD
+        distance=$(git rev-list --count refs/tags/v30.41.0..HEAD)
+        python -I - "30.41.1.dev$distance" <<'PY'
+        import sys
+        from importlib.metadata import version
+
+        import sqlglot
+
+        expected = sys.argv[1]
+        installed = version("sqlglot")
+        if installed != expected or sqlglot.__version__ != expected:
+            raise SystemExit(
+                f"Expected {expected}, got wheel={installed}, module={sqlglot.__version__}"
+            )
+        print(f"Verified SQLGlot {expected}")
+        PY
     - name: Run tests and linter checks
       run: |
         source ./.venv/bin/activate
