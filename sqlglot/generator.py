@@ -89,6 +89,15 @@ def _build_dispatch(
     return dispatch
 
 
+class ParameterPrefix:
+    """SQL bind markers shared by positional parameters and named placeholders."""
+
+    AT = "@"
+    COLON = ":"
+    DOLLAR = "$"
+    PERCENT = "%"
+
+
 class Generator:
     """
     Generator converts a given syntax tree to the corresponding SQL string.
@@ -739,8 +748,8 @@ class Generator:
 
     STRUCT_DELIMITER: t.ClassVar = ("<", ">")
 
-    PARAMETER_TOKEN = "@"
-    NAMED_PLACEHOLDER_TOKEN = ":"
+    PARAMETER_TOKEN = ParameterPrefix.AT
+    NAMED_PLACEHOLDER_TOKEN = ParameterPrefix.COLON
 
     EXPRESSION_PRECEDES_PROPERTIES_CREATABLES: t.ClassVar[set[str]] = set()
 

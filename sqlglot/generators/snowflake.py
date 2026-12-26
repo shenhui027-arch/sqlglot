@@ -379,7 +379,7 @@ class SnowflakeGenerator(generator.Generator):
     DAYOFWEEK_ZERO_BASED = True
     BYTE_STRING_FUNCTION = "HEX_DECODE_BINARY"
     SELECT_KINDS = ()
-    PARAMETER_TOKEN = "$"
+    PARAMETER_TOKEN = generator.ParameterPrefix.DOLLAR
     MATCHED_BY_SOURCE = False
     SUPPORTS_MULTI_ARG_CHR = False
     MERGE_ALL_BY_NAME = True

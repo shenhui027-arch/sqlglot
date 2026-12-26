@@ -515,14 +515,11 @@ class Compress(Expression, Func):
     arg_types = {"this": True, "method": False}
 
 
+_CIPHER_ARGS = dict(this=True, passphrase=True, aad=False, encryption_method=False)
+
+
 class Decrypt(Expression, Func):
-    arg_types = {
-        "this": True,
-        "passphrase": True,
-        "aad": False,
-        "encryption_method": False,
-        "safe": False,
-    }
+    arg_types = {**_CIPHER_ARGS, "safe": False}
 
 
 class DecryptRaw(Expression, Func):
@@ -546,7 +543,7 @@ class DecompressString(Expression, Func):
 
 
 class Encrypt(Expression, Func):
-    arg_types = {"this": True, "passphrase": True, "aad": False, "encryption_method": False}
+    arg_types = _CIPHER_ARGS
 
 
 class EncryptRaw(Expression, Func):

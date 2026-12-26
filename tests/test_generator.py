@@ -16,6 +16,18 @@ _EXPRESSION_IS_COMPILED = is_compiled(_core_module)
 
 
 class TestGenerator(unittest.TestCase):
+    def test_bind_markers(self):
+        for dialect, positional, named in (
+            ("", "@v", ":v"),
+            ("bigquery", "@v", "@v"),
+            ("duckdb", "$v", "$v"),
+            ("postgres", "$v", "%(v)s"),
+            ("snowflake", "$v", ":v"),
+        ):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(exp.Parameter(this=exp.var("v")).sql(dialect), positional)
+                self.assertEqual(exp.Placeholder(this="v").sql(dialect), named)
+
     def test_generator_memory(self):
         for name in Dialects:
             with self.subTest(dialect=name):

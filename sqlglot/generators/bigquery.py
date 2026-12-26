@@ -496,7 +496,7 @@ class BigQueryGenerator(generator.Generator):
     JSON_PATH_SINGLE_QUOTE_ESCAPE = True
     CAN_IMPLEMENT_ARRAY_ANY = True
     SUPPORTS_TO_NUMBER = False
-    NAMED_PLACEHOLDER_TOKEN = "@"
+    NAMED_PLACEHOLDER_TOKEN = generator.ParameterPrefix.AT
     HEX_FUNC = "TO_HEX"
     WITH_PROPERTIES_PREFIX = "OPTIONS"
     SUPPORTS_EXPLODING_PROJECTIONS = False

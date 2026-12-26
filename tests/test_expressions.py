@@ -785,6 +785,16 @@ class TestExprs(unittest.TestCase):
         expression._hash = 0
         self.assertEqual(hash(expression), 0)
 
+    def test_cipher_argument_contract(self):
+        for kind in (exp.Encrypt, exp.Decrypt):
+            with self.subTest(kind=kind):
+                args = [exp.column(k) for k in ("value", "phrase", "aad", "method")]
+                expr = kind.from_arg_list(args)
+                self.assertEqual(expr.args["passphrase"], args[1])
+                self.assertEqual(expr.args["encryption_method"], args[3])
+                self.assertTrue(kind.from_arg_list(args[:1]).error_messages())
+                self.assertFalse(kind.from_arg_list(args[:2]).error_messages())
+
     def test_invalid_expression_inputs(self):
         with self.assertRaises(ValueError):
             exp.Expr.load(None)

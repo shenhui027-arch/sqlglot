@@ -310,8 +310,8 @@ class PostgresGenerator(generator.Generator):
     TABLE_HINTS = False
     QUERY_HINTS = False
     NVL2_SUPPORTED = False
-    PARAMETER_TOKEN = "$"
-    NAMED_PLACEHOLDER_TOKEN = "%"
+    PARAMETER_TOKEN = generator.ParameterPrefix.DOLLAR
+    NAMED_PLACEHOLDER_TOKEN = generator.ParameterPrefix.PERCENT
     TABLESAMPLE_SIZE_IS_ROWS = False
     TABLESAMPLE_SEED_KEYWORD = "REPEATABLE"
     SUPPORTS_SELECT_INTO = True
