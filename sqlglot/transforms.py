@@ -529,7 +529,10 @@ def explode_projection_to_unnest(
                     else:
                         alias = select.replace(exp.alias_(select, ""))
                         explode = find_in_scope(alias, exp.Explode)
-                        assert explode
+                        if explode is None:
+                            raise UnsupportedError(
+                                "Expected an EXPLODE expression in the projection"
+                            )
 
                     is_posexplode = isinstance(explode, exp.Posexplode)
                     explode_arg = explode.this
@@ -876,7 +879,7 @@ def unqualify_pivot_fields(expression: exp.Expr) -> exp.Expr:
 
 
 def remove_unique_constraints(expression: exp.Expr) -> exp.Expr:
-    assert isinstance(expression, exp.Create)
+    expression = expression.assert_is(exp.Create)
     for constraint in expression.find_all(exp.UniqueColumnConstraint):
         parent = constraint.parent
         (parent if isinstance(parent, (exp.ColumnConstraint, exp.Constraint)) else constraint).pop()
@@ -888,7 +891,7 @@ def ctas_with_tmp_tables_to_create_tmp_view(
     expression: exp.Expr,
     tmp_storage_provider: t.Callable[[exp.Expr], exp.Expr] = lambda e: e,
 ) -> exp.Expr:
-    assert isinstance(expression, exp.Create)
+    expression = expression.assert_is(exp.Create)
     properties: exp.Properties | None = expression.args.get("properties")
     temporary = any(
         isinstance(prop, exp.TemporaryProperty)
@@ -914,7 +917,7 @@ def move_schema_columns_to_partitioned_by(expression: exp.Expr) -> exp.Expr:
     PARTITIONED BY value is an array of column names, they are transformed into a schema.
     The corresponding columns are removed from the create statement.
     """
-    assert isinstance(expression, exp.Create)
+    expression = expression.assert_is(exp.Create)
     schema = expression.this
     is_partitionable = expression.kind in {"TABLE", "VIEW"}
 
@@ -937,7 +940,7 @@ def move_partitioned_by_to_schema_columns(expression: exp.Expr) -> exp.Expr:
 
     Currently, SQLGlot uses the DATASOURCE format for Spark 3.
     """
-    assert isinstance(expression, exp.Create)
+    expression = expression.assert_is(exp.Create)
     prop = expression.find(exp.PartitionedByProperty)
     if (
         prop
@@ -1026,11 +1029,13 @@ def eliminate_join_marks(expression: exp.Expr) -> exp.Expr:
             continue
 
         # knockout: we do not support left correlation (see point 2)
-        assert not scope.is_correlated_subquery, "Correlated queries are not supported"
+        if scope.is_correlated_subquery:
+            raise AssertionError("Correlated queries are not supported")
 
         # make sure we have AND of ORs to have clear join terms
         where = normalize(where.this)
-        assert normalized(where), "Cannot normalize JOIN predicates"
+        if not normalized(where):
+            raise AssertionError("Cannot normalize JOIN predicates")
         # dict of {name: list of join AND conditions}
         joins_ons: defaultdict[str, list[exp.Expr]] = defaultdict(list)
         for cond in [where] if not isinstance(where, exp.And) else where.flatten():
@@ -1040,9 +1045,8 @@ def eliminate_join_marks(expression: exp.Expr) -> exp.Expr:
             if not left_join_table:
                 continue
 
-            assert not (len(left_join_table) > 1), (
-                "Cannot combine JOIN predicates from different tables"
-            )
+            if len(left_join_table) > 1:
+                raise AssertionError("Cannot combine JOIN predicates from different tables")
 
             for col in join_cols:
                 col.set("join_mark", False)
@@ -1073,9 +1077,8 @@ def eliminate_join_marks(expression: exp.Expr) -> exp.Expr:
 
         if query_from.alias_or_name in new_joins:
             only_old_joins: set[str] = old_joins.keys() - new_joins.keys()
-            assert len(only_old_joins) >= 1, (
-                "Cannot determine which table to use in the new FROM clause"
-            )
+            if not only_old_joins:
+                raise AssertionError("Cannot determine which table to use in the new FROM clause")
 
             new_from_name = list[str](only_old_joins)[0]
             query.set("from_", exp.From(this=old_joins[new_from_name].this))

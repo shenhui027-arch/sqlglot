@@ -841,7 +841,8 @@ def _traverse_set_operation(scope: Scope) -> Iterator[Scope]:
     set_op_scope_stack: list[Scope] = [scope]
 
     set_op = scope.expression
-    assert isinstance(set_op, exp.SetOperation)
+    if not isinstance(set_op, exp.SetOperation):
+        raise OptimizeError("Expected a set operation in the current scope")
     # Access the args directly instead of the left/right properties, because set operation
     # operands aren't guaranteed to be Query nodes, e.g. in VALUES (1) UNION ALL SELECT 1
     expression_stack: list[exp.Expr] = [set_op.expression, set_op.this]

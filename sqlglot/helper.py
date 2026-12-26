@@ -55,7 +55,7 @@ def suggest_closest_match_and_fail(
     kind: str,
     word: str,
     possibilities: Iterable[str],
-) -> None:
+) -> t.NoReturn:
     close_matches = get_close_matches(word, possibilities, n=1)
 
     similar = seq_get(close_matches, 0) or ""

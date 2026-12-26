@@ -18,8 +18,8 @@ class Table:
         self.column_range = column_range
         self.reader: t.Any = RowReader(self.columns, self.column_range)
         self.rows: t.Any = rows or []
-        if rows:
-            assert len(rows[0]) == len(self.columns)
+        for row in self.rows:
+            self._validate_row(row)
         self.range_reader = RangeReader(self)
 
     def add_columns(self, *columns: str) -> None:
@@ -30,8 +30,12 @@ class Table:
             )
         self.reader = RowReader(self.columns, self.column_range)
 
+    def _validate_row(self, row: t.Any) -> None:
+        if len(row) != len(self.columns):
+            raise ValueError(f"Expected {len(self.columns)} columns, found {len(row)}")
+
     def append(self, row: t.Any) -> None:
-        assert len(row) == len(self.columns)
+        self._validate_row(row)
         self.rows.append(row)
 
     def pop(self) -> None:

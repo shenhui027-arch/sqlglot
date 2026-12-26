@@ -380,7 +380,8 @@ class Resolver:
 
         """
         expression = join_ancestor.parent if join_group else self.scope.expression
-        assert expression is not None
+        if expression is None:
+            raise OptimizeError("Cannot resolve columns without an enclosing expression")
         args = expression.args
 
         # Collect the sources visible up to the current join.

@@ -780,6 +780,22 @@ class TestExprs(unittest.TestCase):
         expression = parse_one("WITH x AS (SELECT a FROM y) SELECT a FROM x")
         self.assertEqual([s.sql() for s in expression.ctes], ["x AS (SELECT a FROM y)"])
 
+    def test_zero_hash_is_a_valid_cached_hash(self):
+        expression = exp.column("a")
+        expression._hash = 0
+        self.assertEqual(hash(expression), 0)
+
+    def test_invalid_expression_inputs(self):
+        with self.assertRaises(ValueError):
+            exp.Expr.load(None)
+        with self.assertRaises(ValueError):
+            exp.column("a").transform(lambda _: None)
+        for operation in (exp.union, exp.intersect, exp.except_):
+            with self.subTest(operation=operation):
+                for operands in ((), ("SELECT 1",)):
+                    with self.assertRaises(ValueError):
+                        operation(*operands)
+
     def test_hash(self):
         self.assertEqual(
             {
@@ -1619,6 +1635,16 @@ FROM foo""",
     def test_hash_large_ast(self):
         expr = parse_one("SELECT 1 UNION ALL " * 3000 + "SELECT 1")
         assert expr == expr
+
+    def test_literal_number_conversion_errors(self):
+        class InvalidLiteral(exp.Literal):
+            def to_py(self):
+                raise RuntimeError("conversion failed")
+
+        with self.assertRaisesRegex(RuntimeError, "conversion failed"):
+            InvalidLiteral.number("1")
+        for text in ("NaN", "sNaN", "binary_double_nan"):
+            self.assertEqual(exp.Literal.number(text).this, text)
 
     def test_literal_number(self):
         for number in (

@@ -365,7 +365,8 @@ def to_interval(interval: str | Expr) -> Interval:
         interval = interval.this
 
     interval = maybe_parse(f"INTERVAL {interval}")
-    assert isinstance(interval, Interval)
+    if not isinstance(interval, Interval):
+        raise ValueError("Invalid interval expression.")
     return interval
 
 

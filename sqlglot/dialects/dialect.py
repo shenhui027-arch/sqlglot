@@ -1200,7 +1200,6 @@ class Dialect(metaclass=_Dialect):
                 all_dialects = set(DIALECT_MODULE_NAMES) | set(cls._classes.keys())
                 suggest_closest_match_and_fail("dialect", dialect_name, all_dialects)
 
-            assert result is not None
             return result(**kwargs)
 
         raise ValueError(f"Invalid dialect type for '{dialect}': '{type(dialect)}'.")

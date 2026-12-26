@@ -470,7 +470,8 @@ class SetOperation(Step):
     def from_expression(
         cls, expression: exp.Expr, ctes: dict[str, Step] | None = None
     ) -> SetOperation:
-        assert isinstance(expression, exp.SetOperation)
+        if not isinstance(expression, exp.SetOperation):
+            raise TypeError("Expected a set operation when building the plan")
 
         left = Step.from_expression(expression.left, ctes)
         # SELECT 1 UNION SELECT 2  <-- these subqueries don't have names

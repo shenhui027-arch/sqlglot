@@ -2309,7 +2309,6 @@ def union(
     Returns:
         The new Union instance.
     """
-    assert len(expressions) >= 2, "At least two expressions are required by `union`."
     return _apply_set_operation(
         *expressions, set_operation=Union, distinct=distinct, dialect=dialect, copy=copy, **opts
     )
@@ -2340,7 +2339,6 @@ def intersect(
     Returns:
         The new Intersect instance.
     """
-    assert len(expressions) >= 2, "At least two expressions are required by `intersect`."
     return _apply_set_operation(
         *expressions, set_operation=Intersect, distinct=distinct, dialect=dialect, copy=copy, **opts
     )
@@ -2371,7 +2369,6 @@ def except_(
     Returns:
         The new Except instance.
     """
-    assert len(expressions) >= 2, "At least two expressions are required by `except_`."
     return _apply_set_operation(
         *expressions, set_operation=Except, distinct=distinct, dialect=dialect, copy=copy, **opts
     )

@@ -190,6 +190,14 @@ class TestExecutor(unittest.TestCase):
     def test_execute_tpcds(self):
         self._mp_execute(TPCDS_SCHEMA, self.tpcds_tables, self.tpcds_sqls, False)
 
+    def test_row_width_is_checked_before_mutation(self):
+        with self.assertRaises(ValueError):
+            Table(["a"], [(1,), (2, 3)])
+        table = Table(["a"], [(1,)])
+        with self.assertRaises(ValueError):
+            table.append(())
+        self.assertEqual(table.rows, [(1,)])
+
     def test_execute_callable(self):
         tables = {
             "x": [

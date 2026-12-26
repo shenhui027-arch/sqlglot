@@ -34,7 +34,8 @@ def isolate_table_selects(
             continue
 
         for _, source in scope.selected_sources.values():
-            assert source.parent
+            if source.parent is None:
+                raise OptimizeError("Cannot isolate a source without a parent")
 
             if (
                 not isinstance(source, exp.Table)

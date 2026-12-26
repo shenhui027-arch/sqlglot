@@ -216,7 +216,8 @@ def projection_reachability(
         clauses need no separate registration. Nested queries have their own owners.
         """
         while id(node) not in owners:
-            assert node.parent is not None
+            if node.parent is None:
+                raise OptimizeError("Projection has no enclosing scope")
             node = node.parent
 
         return owners[id(node)]
@@ -237,7 +238,8 @@ def projection_reachability(
         for child in scope.subquery_scopes:
             anchor = child.expression.parent
 
-            assert anchor is not None
+            if anchor is None:
+                raise OptimizeError("Subquery is detached from its enclosing query")
             owner(anchor).dependencies.extend([scope_nodes[child], *output_nodes[child]])
 
         # A wrapper such as (SELECT ...) LIMIT 1 exposes its inner query's outputs.

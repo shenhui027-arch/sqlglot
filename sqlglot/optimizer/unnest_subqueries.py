@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlglot import exp
+from sqlglot.errors import OptimizeError
 from sqlglot.helper import name_sequence
 from sqlglot.optimizer.scope import Scope, ScopeType, find_in_scope, traverse_scope
 from sqlglot.optimizer.helpers import (
@@ -247,6 +248,11 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
     if parent_predicate is not None and parent_predicate.parent_select is not parent_select:
         return
 
+    if isinstance(parent_predicate, (exp.All, exp.Any)) and not isinstance(
+        parent_predicate.parent, exp.Binary
+    ):
+        raise OptimizeError("ALL and ANY subqueries require a binary comparison")
+
     other = _other_operand(parent_predicate)
     if isinstance(parent_predicate, (exp.In, exp.Any, exp.All)) and (
         select.args.get("group")
@@ -488,7 +494,6 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
         alias = exp.column(next(key_aliases[key] for key in group_by), table_alias)
         parent_predicate = _replace(parent_predicate, f"NOT {alias} IS NULL")
     elif isinstance(parent_predicate, exp.All):
-        assert issubclass(op_type, exp.Binary)
         if value.this in group_by:
             predicate = op_type(this=other, expression=alias)
         else:
@@ -504,7 +509,6 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
             parent_predicate.parent, exp.paren(alias.is_(exp.null()).or_(predicate))
         )
     elif isinstance(parent_predicate, exp.Any):
-        assert issubclass(op_type, exp.Binary)
         if value.this in group_by:
             predicate = op_type(this=other, expression=alias)
             parent_predicate = _replace(parent_predicate.parent, predicate)

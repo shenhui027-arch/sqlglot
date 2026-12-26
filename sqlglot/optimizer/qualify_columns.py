@@ -801,7 +801,8 @@ def _same_dot_parts(left: exp.Expr, right: exp.Expr) -> bool:
         if (left.meta_get("dot_parts") or None) != (right.meta_get("dot_parts") or None):
             return False
         for child in left.iter_expressions():
-            assert child.arg_key is not None
+            if child.arg_key is None:
+                raise OptimizeError("Missing argument key in column path")
             other = right.args[child.arg_key]
             if child.index is not None:
                 other = other[child.index]

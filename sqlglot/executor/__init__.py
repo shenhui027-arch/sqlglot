@@ -58,7 +58,8 @@ def execute(
 
         for keys in flattened_tables:
             table = nested_get(tables_.mapping, *zip(keys, keys))
-            assert table is not None
+            if table is None:
+                raise ExecuteError(f"Missing table for schema inference: {keys}")
 
             for column in table.columns:
                 value = table[0][column]

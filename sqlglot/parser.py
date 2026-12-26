@@ -4385,14 +4385,13 @@ class Parser:
         if cte:
             this = self._parse_statement()
 
-            if not this:
-                self.raise_error("Failed to parse any statement following CTE")
-                return cte
-
             while isinstance(this, exp.Subquery) and this.is_wrapper:
                 this = this.this
 
-            assert this is not None
+            if this is None:
+                self.raise_error("Failed to parse any statement following CTE")
+                return cte
+
             if "with_" in this.arg_types:
                 if inner_cte := this.args.get("with_"):
                     cte.set("expressions", cte.expressions + inner_cte.expressions)
@@ -7421,7 +7420,10 @@ class Parser:
             self._retreat(index2)
 
         if not this:
-            assert type_token is not None
+            if type_token is None:
+                self.raise_error("Expected a data type")
+                self._retreat(index)
+                return None
             if self._match_text_seq("UNSIGNED"):
                 unsigned_type_token = self.SIGNED_TO_UNSIGNED_TYPE_TOKEN.get(type_token)
                 if not unsigned_type_token:

@@ -541,7 +541,8 @@ class Expr:
         from sqlglot.serde import load
 
         result = load(obj)
-        assert isinstance(result, Expr)
+        if not isinstance(result, Expr):
+            raise ValueError("Expected a serialized expression")
         return result
 
     def and_(
@@ -884,7 +885,7 @@ class Expression(Expr):
                             hash_ = hash((hash_, k, v.lower() if vt is str else v))
 
                 node._hash = hash_
-        assert self._hash
+            return hash_
         return self._hash
 
     def __reduce__(
@@ -1273,7 +1274,8 @@ class Expression(Expr):
             elif parent and arg_key and new_node is not node:
                 parent.set(arg_key, new_node, index)
 
-        assert root
+        if root is None:
+            raise ValueError("A transformation cannot remove the root expression")
         return root
 
     def replace(self, expression: T) -> T:
@@ -1712,7 +1714,8 @@ class Func(Condition):
     @classmethod
     def sql_name(cls) -> str:
         sql_names = cls.sql_names()
-        assert sql_names, f"Expected non-empty 'sql_names' for Func: {cls.__name__}."
+        if not sql_names:
+            raise ValueError(f"Expected non-empty 'sql_names' for Func: {cls.__name__}.")
         return sql_names[0]
 
     @classmethod
@@ -1783,11 +1786,14 @@ class Literal(Expression, Condition):
         lit = cls(this=str(number), is_string=False)
         try:
             to_py = lit.to_py()
-            if not isinstance(to_py, str) and to_py < 0:
-                lit.set("this", str(to_py.copy_abs() if isinstance(to_py, Decimal) else abs(to_py)))
-                return Neg(this=lit)
-        except Exception:
-            pass
+        except ValueError:
+            # Dialect-specific number formats can be preserved without conversion.
+            return lit
+        if isinstance(to_py, Decimal) and to_py.is_nan():
+            return lit
+        if not isinstance(to_py, str) and to_py < 0:
+            lit.set("this", str(to_py.copy_abs() if isinstance(to_py, Decimal) else abs(to_py)))
+            return Neg(this=lit)
         return lit
 
     @classmethod
@@ -2893,6 +2899,8 @@ def _apply_set_operation(
     copy: bool = True,
     **opts: Unpack[ParserNoDialectArgs],
 ) -> t.Any:
+    if len(expressions) < 2:
+        raise ValueError(f"At least two expressions are required by {set_operation.__name__}.")
     return reduce(
         lambda x, y: set_operation(this=x, expression=y, distinct=distinct, **opts),
         (maybe_parse(e, dialect=dialect, copy=copy, **opts) for e in expressions),
