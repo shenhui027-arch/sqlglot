@@ -5,6 +5,7 @@ import statistics
 from functools import wraps
 
 from sqlglot import exp
+from sqlglot.errors import ExecuteError
 from sqlglot.generator import Generator
 from sqlglot.helper import PYTHON_VERSION, is_int, seq_get
 
@@ -206,6 +207,13 @@ def intdiv(this, e):
 
 
 @null_if_any
+def extract(unit, value):
+    if unit not in ("year", "month", "day", "hour", "minute", "second", "microsecond"):
+        raise ExecuteError(f"Unsupported date part: {unit}")
+    return getattr(value, unit)
+
+
+@null_if_any
 def interval(this, unit):
     plural = unit + "S"
     if plural in Generator.TIME_PART_SINGULARS:
@@ -247,7 +255,6 @@ def jsonextract(this, expression):
 
 
 ENV = {
-    "exp": exp,
     "AND": sql_and,
     # aggs
     "ARRAYAGG": list,
@@ -258,6 +265,7 @@ ENV = {
     "MAX": filter_nulls(max),
     "MIN": filter_nulls(min),
     "SUM": filter_nulls(sum),
+    "STDDEVSAMP": filter_nulls(lambda acc: statistics.stdev(acc) if len(acc) > 1 else None),
     # scalar functions
     "ABS": null_if_any(lambda this: abs(this)),
     "ADD": null_if_any(lambda e, this: e + this),
@@ -280,7 +288,7 @@ ENV = {
     "DIV": null_if_any(lambda e, this: e / this),
     "DOT": null_if_any(lambda e, this: e[this]),
     "EQ": null_if_any(lambda this, e: this == e),
-    "EXTRACT": null_if_any(lambda this, e: getattr(e, this)),
+    "EXTRACT": extract,
     "GT": null_if_any(lambda this, e: this > e),
     "GTE": null_if_any(lambda this, e: this >= e),
     "IF": lambda predicate, true, false: true if predicate else false,

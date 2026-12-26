@@ -67,6 +67,61 @@ def mp_execute(expression, meta):
     return execute(expression, schema=_schema, tables=tables)
 
 
+class TestBoundExpressions(unittest.TestCase):
+    def test_context_only_accepts_bound_sql(self):
+        executor = PythonExecutor()
+        context = executor.context({})
+        for value in ("1 + 2", parse_one("1 + 2"), object()):
+            with self.subTest(value=value), self.assertRaises(ExecuteError):
+                context.eval(value)
+        with self.assertRaisesRegex(ExecuteError, "Unsupported function"):
+            executor.generate(exp.Anonymous(this="len", expressions=[exp.Literal.string("abc")]))
+        with self.assertRaisesRegex(ExecuteError, "Unsupported expression"):
+            executor.generate(exp.Select())
+        with self.assertRaisesRegex(ExecuteError, "Unsupported date part"):
+            context.eval(executor.generate(parse_one("EXTRACT(UNSUPPORTED FROM CURRENT_DATE)")))
+        self.assertEqual(context.eval(executor.generate(exp.var("scope"))), "scope")
+
+    def test_names_and_values_are_data(self):
+        name, table = 'part "A"', "O'Neil"
+        executor = PythonExecutor(env={"CUSTOM": lambda x: x + "!"})
+        context = executor.context({table: Table([name], [("one",), ("two",)])})
+        expression = exp.Anonymous(this="custom", expressions=[exp.column(name, table=table)])
+        with mock.patch.object(executor.generator, "generate", side_effect=AssertionError):
+            compiled = executor.generate(expression)
+            self.assertEqual([ctx.eval(compiled) for _, ctx in context], ["one!", "two!"])
+            literal = 'line 1\n"line 2"\\path'
+            self.assertEqual(context.eval(executor.generate(exp.Literal.string(literal))), literal)
+
+    def test_bound_scalar_semantics(self):
+        executor = PythonExecutor()
+        for sql, expected in (
+            ("TRUE OR 1 / 0 = 1", True),
+            ("FALSE AND 1 / 0 = 1", False),
+            ("CASE WHEN TRUE THEN 'a' ELSE 1 / 0 END", "a"),
+            ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", 2),
+            ("ARRAY_ANY([1, 2], x -> x > 1)", True),
+            ("EXTRACT(YEAR FROM CAST('2020-01-02' AS DATE))", 2020),
+            ("INTERVAL '2' DAY", datetime.timedelta(days=2)),
+            ("[1, 2, 3][0:2]", [1, 2]),
+            ("ABS(-1.25)", 1.25),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(
+                    executor.context({}).eval(executor.generate(parse_one(sql))), expected
+                )
+
+    def test_sample_standard_deviation(self):
+        for values, expected in (([1, 2, None, 3], 1.0), ([1], None), ([None], None)):
+            with self.subTest(values=values):
+                result = execute(
+                    "SELECT STDDEV_SAMP(x) FROM t",
+                    schema={"t": {"x": "INT"}},
+                    tables={"t": [{"x": x} for x in values]},
+                )
+                self.assertEqual(result.rows, [(expected,)])
+
+
 @unittest.skipIf(SKIP_INTEGRATION, "Skipping Integration Tests since `SKIP_INTEGRATION` is set")
 class TestExecutor(unittest.TestCase):
     @classmethod

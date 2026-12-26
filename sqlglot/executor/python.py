@@ -7,6 +7,7 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ExecuteError
 from sqlglot.executor.context import Context
 from sqlglot.executor.env import ENV
+from sqlglot.executor.evaluator import CompiledExpression
 from sqlglot.executor.table import RowReader, Table
 from sqlglot.generators.python import PythonGenerator
 from sqlglot.optimizer.scope import build_scope
@@ -86,13 +87,11 @@ class PythonExecutor:
         return contexts[root].tables[root.name]
 
     def generate(self, expression):
-        """Convert a SQL expression into literal Python code and compile it into bytecode."""
+        """Bind an expression to the registered SQL functions once per plan step."""
         if not expression:
             return None
 
-        expression = self._replace_subqueries(expression)
-        sql = self.generator.generate(expression)
-        return compile(sql, sql, "eval", optimize=2)
+        return CompiledExpression(self._replace_subqueries(expression), self.env, self.generator)
 
     def _replace_subqueries(self, expression):
         if not expression.find(*SUBQUERY_NODES):
@@ -124,7 +123,11 @@ class PythonExecutor:
 
         if isinstance(subquery, exp.Exists):
             return subquery, exp.func(
-                "SUBQUERY_EXISTS", plan, exp.var("scope"), *outer_columns, copy=False
+                "SUBQUERY_EXISTS",
+                plan,
+                exp.Var(this="scope", executor_scope=True),
+                *outer_columns,
+                copy=False,
             )
 
         if len(query.selects) != 1:
@@ -139,7 +142,11 @@ class PythonExecutor:
             return self._compile_quantified(parent, "ANY", plan, outer_columns, op="EQ")
 
         return subquery, exp.func(
-            "SUBQUERY_SCALAR", plan, exp.var("scope"), *outer_columns, copy=False
+            "SUBQUERY_SCALAR",
+            plan,
+            exp.Var(this="scope", executor_scope=True),
+            *outer_columns,
+            copy=False,
         )
 
     def _compile_quantified(self, comparison, quantifier, plan, outer_columns, op=None):
@@ -150,7 +157,7 @@ class PythonExecutor:
             "SUBQUERY_COMPARISON",
             comparison.this,
             plan,
-            exp.var("scope"),
+            exp.Var(this="scope", executor_scope=True),
             exp.Literal.string(op or comparison.key.upper()),
             exp.Literal.string(quantifier),
             *outer_columns,
@@ -214,7 +221,7 @@ class PythonExecutor:
         return None if saw_null else not is_any
 
     def generate_tuple(self, expressions):
-        """Convert an array of SQL expressions into tuple of Python byte code."""
+        """Bind a tuple of SQL expressions for execution."""
         if not expressions:
             return tuple()
         return tuple(self.generate(expression) for expression in expressions)

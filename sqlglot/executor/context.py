@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import typing as t
 
+from sqlglot.errors import ExecuteError
 from sqlglot.executor.env import ENV
+from sqlglot.executor.evaluator import CompiledExpression
 
 if t.TYPE_CHECKING:
     from sqlglot.executor.table import Table, TableIter
@@ -12,7 +14,7 @@ class Context:
     """
     Execution context for sql expressions.
 
-    Context is used to hold relevant data tables which can then be queried on with eval.
+    Context holds the tables and readers used by bound SQL expressions.
 
     References to columns can either be scalar or vectors. When set_row is used, column references
     evaluate to scalars while set_range evaluates to vectors. This allows convenient and efficient
@@ -42,8 +44,10 @@ class Context:
         self.row_readers = row_readers
         self.env = {**ENV, **(env or {}), "scope": self.row_readers}
 
-    def eval(self, code):
-        return eval(code, self.env)
+    def eval(self, code: CompiledExpression) -> t.Any:
+        if not isinstance(code, CompiledExpression):
+            raise ExecuteError("Expected an expression bound by the SQL executor")
+        return code.evaluate(self.env["scope"])
 
     def eval_tuple(self, codes):
         return tuple(self.eval(code) for code in codes)
