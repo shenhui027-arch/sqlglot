@@ -487,14 +487,14 @@ class TypeAnnotator:
 
         if self.dialect.QUERY_RESULTS_ARE_STRUCTS and isinstance(scope.expression, exp.Query):
             scope.expression.meta.pop("query_type", None)
-            column_types = (
-                self._get_setop_column_types(scope.expression)
-                if isinstance(scope.expression, exp.SetOperation)
-                else [
+            column_types: t.Sequence[tuple[str, exp.DataType | exp.DType | None]]
+            if isinstance(scope.expression, exp.SetOperation):
+                column_types = self._get_setop_column_types(scope.expression)
+            else:
+                column_types = [
                     (s.output_name, _projected_type(dtype, s) if (dtype := s.type) else None)
                     for s in scope.expression.selects
                 ]
-            )
             struct_type = exp.DataType(
                 this=exp.DType.STRUCT,
                 expressions=[

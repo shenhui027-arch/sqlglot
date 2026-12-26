@@ -1647,12 +1647,15 @@ FROM foo""",
         assert expr == expr
 
     def test_literal_number_conversion_errors(self):
-        class InvalidLiteral(exp.Literal):
-            def to_py(self):
+        class InvalidNumber(str):
+            def __str__(self):
+                return self
+
+            def __int__(self):
                 raise RuntimeError("conversion failed")
 
         with self.assertRaisesRegex(RuntimeError, "conversion failed"):
-            InvalidLiteral.number("1")
+            exp.Literal.number(InvalidNumber("1"))
         for text in ("NaN", "sNaN", "binary_double_nan"):
             self.assertEqual(exp.Literal.number(text).this, text)
 
