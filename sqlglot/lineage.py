@@ -51,17 +51,11 @@ class Node:
         for node in self.walk():
             if isinstance(node.expression, exp.Table):
                 label = f"FROM {node.expression.this}"
-                title = f"<pre>SELECT {node.name} FROM {node.expression.this}</pre>"
+                title = f"SELECT {node.name} {label}"
                 group = 1
             else:
                 label = node.expression.sql(pretty=True, dialect=dialect)
-                source = node.source.transform(
-                    lambda n: (
-                        exp.Tag(this=n, prefix="<b>", postfix="</b>") if n is node.expression else n
-                    ),
-                    copy=False,
-                ).sql(pretty=True, dialect=dialect)
-                title = f"<pre>{source}</pre>"
+                title = node.source.sql(pretty=True, dialect=dialect)
                 group = 0
 
             node_id = id(node)
@@ -677,9 +671,13 @@ class GraphHTML:
         self.edges = edges
 
     def __str__(self):
-        nodes = json.dumps(list(self.nodes.values()))
-        edges = json.dumps(self.edges)
-        options = json.dumps(self.options)
+        def script_data(value: t.Any) -> str:
+            # HTML tokenization precedes JavaScript string parsing in an inline script.
+            return json.dumps(value).replace("<", "\\u003c")
+
+        nodes = script_data(list(self.nodes.values()))
+        edges = script_data(self.edges)
+        options = script_data(self.options)
         imports = (
             """<script type="text/javascript" src="https://unpkg.com/vis-data@latest/peer/umd/vis-data.min.js"></script>
   <script type="text/javascript" src="https://unpkg.com/vis-network@latest/peer/umd/vis-network.min.js"></script>
@@ -692,8 +690,19 @@ class GraphHTML:
   <div id="sqlglot-lineage"></div>
   {imports}
   <script type="text/javascript">
-    var nodes = new vis.DataSet({nodes})
-    nodes.forEach(row => row["title"] = new DOMParser().parseFromString(row["title"], "text/html").body.childNodes[0])
+    var nodes = new vis.DataSet({nodes}.map(row => {{
+        const pre = document.createElement("pre")
+        const text = row.title || ""
+        const start = row.group === 0 && row.label ? text.indexOf(row.label) : -1
+        if (start < 0) {{
+            pre.textContent = text
+        }} else {{
+            const bold = document.createElement("b")
+            bold.textContent = row.label
+            pre.append(text.slice(0, start), bold, text.slice(start + row.label.length))
+        }}
+        return {{...row, title: pre}}
+    }}))
 
     new vis.Network(
         document.getElementById("sqlglot-lineage"),

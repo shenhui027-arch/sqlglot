@@ -14,6 +14,18 @@ class TestLineage(unittest.TestCase):
     def setUpClass(cls):
         sqlglot.schema = MappingSchema()
 
+    def test_html_preserves_sql_as_text(self) -> None:
+        node = lineage("a", "SELECT '<cost> & 1' AS a FROM t", schema={})
+        original = node.source.sql()
+        graph = node.to_html(imports=False, options={"title": "</script>"})
+        self.assertIn("<cost> & 1", graph.nodes[id(node)]["title"])
+        self.assertEqual(node.source.sql(), original)
+        self.assertEqual(node.to_html(imports=False).nodes, graph.nodes)
+        html = str(graph)
+        self.assertEqual(html.count("</script>"), 1)
+        self.assertNotIn("<cost>", html)
+        self.assertIn(r"\u003ccost>", html)
+
     def test_lineage(self) -> None:
         node = lineage(
             "a",
