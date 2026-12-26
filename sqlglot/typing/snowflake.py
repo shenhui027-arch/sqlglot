@@ -4,7 +4,7 @@ import typing as t
 
 from sqlglot import exp
 from sqlglot.helper import seq_get
-from sqlglot.typing import EXPRESSION_METADATA, annotate_by_numeric_arg
+from sqlglot.typing import EXPRESSION_METADATA, annotate_binary_concat, annotate_by_numeric_arg
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -16,12 +16,51 @@ MAX_PRECISION = 38
 MAX_SCALE = 37
 
 
+def _annotate_array(self: TypeAnnotator, expression: exp.Array) -> exp.Expr:
+    # Values are VARIANTs, but arrays of parsed JSON or of arrays keep that element type, so that
+    # e.g. JSON's zero-based subscripts can be told apart from SQL arrays' at any nesting depth
+    types = {
+        exp.DataType.build(exp.DType.JSON if isinstance(v, exp.ParseJSON) else v.type)
+        for v in expression.expressions
+        if not v.is_type(exp.DType.NULL)
+    }
+    element = types.pop() if len(types) == 1 else None
+    if element and element.is_type(exp.DType.JSON, exp.DType.ARRAY):
+        return self._set_type(
+            expression, exp.DataType.build(exp.DType.ARRAY, expressions=[element], nested=True)
+        )
+    return self._set_type(expression, exp.DType.ARRAY)
+
+
 def _annotate_reverse(self: TypeAnnotator, expression: exp.Reverse) -> exp.Reverse:
     expression = self._annotate_by_args(expression, "this")
     if expression.is_type(exp.DType.NULL):
         # Snowflake treats REVERSE(NULL) as a VARCHAR
         self._set_type(expression, exp.DType.VARCHAR)
 
+    return expression
+
+
+def _annotate_concat_ws(self: TypeAnnotator, expression: exp.ConcatWs) -> exp.ConcatWs:
+    args = expression.expressions
+    self._annotate_by_args(expression, args[1] if len(args) == 2 else "expressions")
+    if not expression.is_type(exp.DType.UNKNOWN, *exp.DataType.BINARY_TYPES):
+        self._set_type(expression, exp.DType.VARCHAR)
+    return expression
+
+
+def _annotate_left_right_substring_pad(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
+    expression = self._annotate_by_args(expression, "this")
+    if isinstance(expression, exp.Pad) and expression.is_type(exp.DType.NULL):
+        fill = expression.args.get("fill_pattern")
+        if fill is not None and fill.is_type(exp.DType.UNKNOWN):
+            self._set_type(expression, exp.DType.UNKNOWN)
+        elif fill is not None and fill.is_type(*exp.DataType.BINARY_TYPES):
+            self._set_type(expression, exp.DType.BINARY)
+        else:
+            self._set_type(expression, exp.DType.VARCHAR)
+    elif not expression.is_type(exp.DType.UNKNOWN, *exp.DataType.BINARY_TYPES):
+        self._set_type(expression, exp.DType.VARCHAR)
     return expression
 
 
@@ -41,14 +80,30 @@ def _annotate_timestamp_from_parts(
 
 
 def _annotate_date_or_time_add(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
-    if (
-        expression.this.is_type(exp.DType.DATE)
-        and expression.text("unit").upper() not in DATE_PARTS
-    ):
+    this = expression.this
+    if this.is_type(*exp.DataType.TEXT_TYPES):
+        self._set_type(expression, exp.DType.TIMESTAMPNTZ)
+    elif this.is_type(exp.DType.DATE) and expression.text("unit").upper() not in DATE_PARTS:
         self._set_type(expression, exp.DType.TIMESTAMPNTZ)
     else:
         self._annotate_by_args(expression, "this")
     return expression
+
+
+def _annotate_sub(self: TypeAnnotator, expression: exp.Sub) -> exp.Sub:
+    self._annotate_binary(expression)
+    if expression.left.is_type(exp.DType.DATE) and expression.right.is_type(exp.DType.DATE):
+        self._set_type(expression, exp.DType.INT)
+    return expression
+
+
+def _annotate_nvl2(self: TypeAnnotator, expression: exp.Nvl2) -> exp.Expr:
+    true_type = expression.args["true"].type
+    false = expression.args.get("false")
+    return self._set_type(
+        expression,
+        true_type if false is not None and true_type == false.type else exp.DType.UNKNOWN,
+    )
 
 
 def _annotate_decode_case(self: TypeAnnotator, expression: exp.DecodeCase) -> exp.DecodeCase:
@@ -271,23 +326,22 @@ EXPRESSION_METADATA = {
             exp.ArrayDistinct,
             exp.ArrayExcept,
             exp.DateTrunc,
-            exp.Left,
             exp.Mode,
-            exp.Pad,
-            exp.Right,
             exp.Round,
             exp.Stuff,
-            exp.Substring,
             exp.TimeSlice,
             exp.TimestampTrunc,
         }
+    },
+    **{
+        expr_type: {"annotator": _annotate_left_right_substring_pad}
+        for expr_type in {exp.Left, exp.Pad, exp.Right, exp.Substring}
     },
     **{
         expr_type: {"returns": exp.DType.ARRAY}
         for expr_type in (
             exp.ApproxTopK,
             exp.ApproxTopKEstimate,
-            exp.Array,
             exp.ArrayAgg,
             exp.ArrayAppend,
             exp.ArrayCompact,
@@ -389,6 +443,8 @@ EXPRESSION_METADATA = {
             exp.ManhattanDistance,
             exp.MonthsBetween,
             exp.Normal,
+            exp.StX,
+            exp.StY,
         }
     },
     exp.Kurtosis: {"annotator": _annotate_kurtosis},
@@ -562,9 +618,22 @@ EXPRESSION_METADATA = {
             exp.VariancePop,
         )
     },
+    exp.Array: {"annotator": _annotate_array},
+    exp.Bracket: {
+        "annotator": lambda self, e: (
+            self._set_type(e, exp.DType.VARIANT)
+            if e.this.is_type(exp.DType.VARIANT)
+            or (e.this.is_type(exp.DType.ARRAY) and not e.this.type.expressions)
+            else self._set_type(e, exp.DType.JSON)
+            if e.this.is_type(exp.DType.JSON)
+            else self._annotate_bracket(e)
+        )
+    },
     exp.ArgMax: {"annotator": _annotate_arg_max_min},
     exp.ArgMin: {"annotator": _annotate_arg_max_min},
-    exp.ConcatWs: {"annotator": lambda self, e: self._annotate_by_args(e, "expressions")},
+    exp.Concat: {"annotator": annotate_binary_concat},
+    exp.ConcatWs: {"annotator": _annotate_concat_ws},
+    exp.DPipe: {"annotator": annotate_binary_concat},
     exp.ConvertTimezone: {
         "annotator": lambda self, e: self._set_type(
             e,
@@ -579,8 +648,10 @@ EXPRESSION_METADATA = {
         )
     },
     exp.Median: {"annotator": _annotate_median},
+    exp.Nvl2: {"annotator": _annotate_nvl2},
     exp.Reverse: {"annotator": _annotate_reverse},
     exp.StrToTime: {"annotator": _annotate_str_to_time},
+    exp.Sub: {"annotator": _annotate_sub},
     exp.TimeAdd: {"annotator": _annotate_date_or_time_add},
     exp.TimestampFromParts: {"annotator": _annotate_timestamp_from_parts},
     exp.WithinGroup: {"annotator": _annotate_within_group},

@@ -7,6 +7,7 @@ import string
 import typing as t
 import sys
 from collections.abc import Iterable, MutableSequence
+from decimal import Decimal
 from enum import Enum, auto
 from functools import reduce
 from builtins import type as Type
@@ -15,8 +16,8 @@ from sqlglot import exp
 from sqlglot.dialects import DIALECT_MODULE_NAMES
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.generator import Generator, unsupported_args
-from sqlglot.expressions import apply_index_offset
 from sqlglot.helper import (
+    DATE_UNITS,
     AutoName,
     find_new_name,
     flatten,
@@ -75,6 +76,7 @@ WRAPPED_JSON_PATH_EXPRESSIONS = (exp.Binary, exp.Predicate, exp.Not, exp.Concat)
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import B, E, F, GeneratorArgs, ParserArgs, BuilderArgs
+    from sqlglot.schema import Schema
     from typing_extensions import Unpack
 
 logger = logging.getLogger("sqlglot")
@@ -557,6 +559,12 @@ class Dialect(metaclass=_Dialect):
     For example, such columns may be excluded from `SELECT *` queries.
     """
 
+    TABLE_PSEUDOCOLUMNS: set[str] = set()
+    """Implicit base-table columns used when no explicit source column matches."""
+
+    GROUP_BY_POSITIONS = True
+    """Whether a number in GROUP BY names a projection, e.g. GROUP BY 1 or ROLLUP (1)."""
+
     SUPPORTS_POSITIONAL_COLUMN_REFS = False
     """Whether qualified `$N` references the Nth column of their source."""
 
@@ -804,6 +812,15 @@ class Dialect(metaclass=_Dialect):
     table NULLs differently in this context.
     """
 
+    DATE_INTERVAL_DATE_UNITS: t.ClassVar[set[str]] = DATE_UNITS
+    """Units for which DATE +/- INTERVAL returns DATE."""
+
+    DATE_INTERVAL_TYPE = exp.DType.DATETIME
+    """Result type of DATE +/- INTERVAL for other units."""
+
+    FOLD_SUBDAY_DATE_INTERVALS: t.ClassVar[tuple[type[exp.Expr], ...]] = ()
+    """Operators that can fold a DATE and a sub-day interval without using a time zone."""
+
     FOLD_MIXED_TEMPORAL_COMPARISONS = True
     """Whether to compare literals of different temporal types as datetimes during simplification."""
 
@@ -932,6 +949,9 @@ class Dialect(metaclass=_Dialect):
     Whether JSON_EXTRACT_SCALAR returns null if a non-scalar value is selected.
     """
 
+    DEFAULT_PROJECTION_NAMES: dict[Type[exp.Expr], str] = {}
+    """Default names for unaliased SELECT expressions in this dialect."""
+
     DEFAULT_FUNCTIONS_COLUMN_NAMES: dict[Type[exp.Func], str | tuple[str, ...]] = {}
     """
     Maps function expressions to their default output column name(s).
@@ -947,11 +967,21 @@ class Dialect(metaclass=_Dialect):
     For example, in BigQuery the default type of the NULL value is INT64.
     """
 
-    LEAST_GREATEST_IGNORES_NULLS = True
+    LAMBDA_INDEX_TYPE: exp.DType | None = None
     """
-    Whether LEAST/GREATEST functions ignore NULL values, e.g:
-    - BigQuery, Snowflake, MySQL, Presto/Trino: LEAST(1, NULL, 2) -> NULL
-    - Spark, Postgres, DuckDB, TSQL: LEAST(1, NULL, 2) -> 1
+    The type of the element position that array functions such as TRANSFORM pass as a
+    lambda's second parameter, or None if the dialect doesn't specify it.
+    """
+
+    LEAST_GREATEST_IGNORES_NULLS: bool | None = None
+    """
+    Whether LEAST/GREATEST skip NULL arguments:
+    - True: NULLs are skipped, e.g. LEAST(1, NULL, 2) -> 1 (Postgres, Spark, DuckDB, T-SQL).
+    - False: any NULL makes the result NULL, e.g. LEAST(1, NULL, 2) -> NULL (BigQuery,
+      MySQL, Oracle, Snowflake, Presto/Trino).
+    - None: unknown, so the base generator leaves calls to or from this dialect unchanged.
+      The DuckDB, Presto, Snowflake and SQLite generators handle NULLs themselves and
+      treat a None source as True.
     """
 
     PRIORITIZE_NON_LITERAL_TYPES = False
@@ -961,6 +991,9 @@ class Dialect(metaclass=_Dialect):
 
     # (inclusive max, type) pairs for integer literals, tried in order; a None max is unbounded
     INT_LITERAL_TYPES: tuple[tuple[int | None, exp.DType], ...] = ((None, exp.DType.INT),)
+
+    EXTRACT_DECIMAL_MIN_VERSION: t.ClassVar[tuple[int, ...]] = (0,)
+    """First version where PostgreSQL-style EXTRACT returns DECIMAL instead of DOUBLE."""
 
     ALIAS_POST_VERSION = True
     """Whether the table alias comes after version (timestamp or iceberg snapshot)."""
@@ -1222,6 +1255,10 @@ class Dialect(metaclass=_Dialect):
             return AliasPrecedence.ALIAS
         return self.COLUMN_ALIAS_PRECEDENCE.get(type(clause), AliasPrecedence.ALIAS)
 
+    def pseudocolumn_in_scope(self, name: str, column: exp.Column, query: exp.Expr) -> bool:
+        """Whether a name from PSEUDOCOLUMNS refers to a pseudocolumn in the current query scope."""
+        return True
+
     def normalize_identifier(self, expression: E) -> E:
         """
         Transforms an identifier in a way that resembles how it'd be resolved by this dialect.
@@ -1381,11 +1418,15 @@ class Dialect(metaclass=_Dialect):
     ) -> str:
         return self.generator(**opts).generate(expression, copy=copy)
 
-    def transpile(self, sql: str, **opts: Unpack[GeneratorArgs]) -> list[str]:
-        return [
-            self.generate(expression, copy=False, **opts) if expression else ""
-            for expression in self.parse(sql)
-        ]
+    def transpile(
+        self,
+        sql: str,
+        *,
+        schema: dict[str, object] | Schema | None = None,
+        **opts: Unpack[GeneratorArgs],
+    ) -> list[str]:
+        statements = self.parse(sql) if schema is None else self.parse(sql, schema=schema)
+        return [self.generate(stmt, copy=False, **opts) if stmt else "" for stmt in statements]
 
     def tokenize(self, sql: str, dialect: DialectType = None) -> list[Token]:
         return self.tokenizer(dialect=dialect).tokenize(sql)
@@ -1411,7 +1452,10 @@ class Dialect(metaclass=_Dialect):
         ]
 
     def int_literal_type(self, expression: exp.Literal) -> exp.DataType | exp.DType:
-        value = int(expression.to_py())
+        return self.integer_type_for_value(int(expression.to_py()))
+
+    def integer_type_for_value(self, value: int | Decimal) -> exp.DType:
+        """Return the type of an integer literal with the given value."""
         for bound, int_type in self.INT_LITERAL_TYPES:
             if bound is None or value <= bound:
                 return int_type
@@ -1434,15 +1478,7 @@ def mod_func_sql(self: Generator, expression: exp.Mod) -> str:
 
 
 def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
-    index = seq_get(
-        apply_index_offset(
-            expression.this,
-            expression.expressions,
-            1 - expression.args.get("offset", 0),
-            dialect=self.dialect,
-        ),
-        0,
-    )
+    index = seq_get(self.bracket_offset_expressions(expression, index_offset=1), 0)
     return self.func("ELEMENT_AT", expression.this, index)
 
 
@@ -1852,7 +1888,8 @@ def var_map_sql(
     values = expression.args.get("values")
 
     if not isinstance(keys, exp.Array) or not isinstance(values, exp.Array):
-        self.unsupported("Cannot convert array columns into map.")
+        if keys is not None or values is not None:
+            self.unsupported("Cannot convert array columns into map.")
         return self.func(map_func_name, keys, values)
 
     args = []
@@ -1867,53 +1904,80 @@ def months_between_sql(self: Generator, expression: exp.MonthsBetween) -> str:
     """
     Transpile MONTHS_BETWEEN to dialects that don't have native support.
 
-    Snowflake's MONTHS_BETWEEN returns whole months + fractional part where:
-    - Fractional part = (DAY(date1) - DAY(date2)) / 31
-    - Special case: If both dates are last day of month, fractional part = 0
-
-    Formula: DATEDIFF('month', date2, date1) + (DAY(date1) - DAY(date2)) / 31.0
+    Snowflake, Spark, Hive and Oracle return whole months + fractional part where:
+    - Fractional part = (DAY(date1) - DAY(date2)) / 31 + (SECONDS(date1) - SECONDS(date2)) / (31 * 86400),
+      where SECONDS is the number of whole seconds since midnight
+    - Special case: If both dates have the same day of month or are both the last day of
+      their month, fractional part = 0 and the time of day is ignored
     """
     date1 = expression.this
     date2 = expression.expression
 
-    # Cast to DATE to ensure consistent behavior
-    date1_cast = exp.cast(date1, exp.DType.DATE, copy=False)
-    date2_cast = exp.cast(date2, exp.DType.DATE, copy=False)
+    if expression.args.get("uses_string_timezones"):
+        # Strings keep their time zone and are converted to the session time zone
+        date1, date2 = (
+            exp.cast(arg, exp.DType.TIMESTAMPTZ)
+            if arg.is_string or self._with_inferred_type(arg).is_type(*exp.DataType.TEXT_TYPES)
+            else arg
+            for arg in (date1, date2)
+        )
 
-    # Whole months: DATEDIFF('month', date2, date1)
+    date1_cast = exp.cast(date1, exp.DType.DATE)
+    date2_cast = exp.cast(date2, exp.DType.DATE)
+
     whole_months = exp.DateDiff(this=date1_cast, expression=date2_cast, unit=exp.var("month"))
 
-    # Day components
     day1 = exp.Day(this=date1_cast.copy())
     day2 = exp.Day(this=date2_cast.copy())
 
-    # Last day of month components
-    last_day_of_month1 = exp.LastDay(this=date1_cast.copy())
-    last_day_of_month2 = exp.LastDay(this=date2_cast.copy())
-
-    day_of_last_day1 = exp.Day(this=last_day_of_month1)
-    day_of_last_day2 = exp.Day(this=last_day_of_month2)
-
-    # Check if both are last day of month
-    last_day1 = exp.EQ(this=day1.copy(), expression=day_of_last_day1)
-    last_day2 = exp.EQ(this=day2.copy(), expression=day_of_last_day2)
-    both_last_day = exp.And(this=last_day1, expression=last_day2)
-
-    # Fractional part: (DAY(date1) - DAY(date2)) / 31.0
-    fractional = exp.Div(
-        this=exp.Paren(this=exp.Sub(this=day1.copy(), expression=day2.copy())),
-        expression=exp.Literal.number("31.0"),
+    last_day1 = exp.EQ(
+        this=day1.copy(), expression=exp.Day(this=exp.LastDay(this=date1_cast.copy()))
+    )
+    last_day2 = exp.EQ(
+        this=day2.copy(), expression=exp.Day(this=exp.LastDay(this=date2_cast.copy()))
+    )
+    whole_months_only = exp.or_(
+        exp.EQ(this=day1.copy(), expression=day2.copy()),
+        exp.and_(last_day1, last_day2, copy=False),
+        copy=False,
     )
 
-    # If both are last day of month, fractional = 0, else calculate fractional
-    fractional_with_check = exp.If(
-        this=both_last_day, true=exp.Literal.number("0"), false=fractional
+    seconds1 = exp.DateDiff(
+        this=exp.cast(date1, exp.DType.TIMESTAMP),
+        expression=date1_cast.copy(),
+        unit=exp.var("second"),
+    )
+    seconds2 = exp.DateDiff(
+        this=exp.cast(date2, exp.DType.TIMESTAMP),
+        expression=date2_cast.copy(),
+        unit=exp.var("second"),
     )
 
-    # Final result: whole_months + fractional
-    result = exp.Add(this=whole_months, expression=fractional_with_check)
+    fractional = exp.Add(
+        this=(day1 - day2) / exp.Literal.number("31.0"),
+        expression=(seconds1 - seconds2) / exp.Literal.number("2678400.0"),  # seconds in 31 days
+    )
+
+    result = whole_months + exp.If(
+        this=whole_months_only, true=exp.Literal.number("0"), false=fractional
+    )
 
     return self.sql(result)
+
+
+def build_array_lambda_func(
+    exp_class: Type[E], name: str, *, supports_mask: bool = False
+) -> t.Callable[[list[exp.Expr]], E | exp.Anonymous]:
+    def _builder(args: list[exp.Expr]) -> E | exp.Anonymous:
+        predicate = seq_get(args, 0)
+        is_mask = supports_mask and not isinstance(predicate, exp.Lambda)
+        if is_mask or len(args) > 2:
+            # The shared expression represents a lambda over a single array.
+            return exp.Anonymous(this=name, expressions=args)
+
+        return exp_class(this=seq_get(args, 1), expression=predicate)
+
+    return _builder
 
 
 def build_formatted_time(
@@ -2035,9 +2099,7 @@ def timestamptrunc_sql(
 def no_timestamp_sql(self: Generator, expression: exp.Timestamp) -> str:
     zone = expression.args.get("zone")
     if not zone:
-        from sqlglot.optimizer.annotate_types import annotate_types
-
-        target_type = annotate_types(expression, dialect=self.dialect).type or exp.DType.TIMESTAMP
+        target_type = self._with_inferred_type(expression).type or exp.DType.TIMESTAMP
         return self.sql(exp.cast(expression.this, target_type))
     if zone.name.lower() in TIMEZONES:
         return self.sql(
@@ -2047,6 +2109,35 @@ def no_timestamp_sql(self: Generator, expression: exp.Timestamp) -> str:
             )
         )
     return self.func("TIMESTAMP", expression.this, zone)
+
+
+def is_wall_clock_at_time_zone(expression: exp.AtTimeZone) -> bool:
+    """
+    Presto's AT TIME ZONE keeps the instant and only changes the zone, while other engines return
+    the zone's wall clock. The two agree when the result is used as a wall clock (truncated,
+    formatted or cast), but not when it is compared, and Presto reads a zoneless operand in the
+    session time zone, which is unknown here.
+    """
+    if not expression.args.get("session_zone"):
+        return True
+
+    parent = expression.parent
+    while isinstance(parent, exp.Paren):
+        parent = parent.parent
+
+    return not (
+        isinstance(parent, exp.Predicate)
+        or expression.this.is_type(exp.DType.TIMESTAMP, exp.DType.DATETIME, exp.DType.TIMESTAMPNTZ)
+    )
+
+
+def session_at_time_zone_sql(self: Generator, expression: exp.AtTimeZone) -> str | None:
+    """Leaves a Presto AT TIME ZONE that has no wall-clock equivalent as AT_TIMEZONE."""
+    if is_wall_clock_at_time_zone(expression):
+        return None
+
+    self.unsupported("AT TIME ZONE on a zoneless value or in a comparison is not supported")
+    return self.func("AT_TIMEZONE", expression.this, expression.args.get("zone"))
 
 
 def no_time_sql(self: Generator, expression: exp.Time) -> str:
@@ -2107,6 +2198,10 @@ def timestrtotime_sql(
     return self.sql(exp.cast(expression.this, datatype, dialect=self.dialect))
 
 
+def build_dayofweek_zero_based(args: BuilderArgs) -> exp.DayOfWeek:
+    return exp.DayOfWeek(this=seq_get(args, 0), zero_based=True)
+
+
 def datestrtodate_sql(self: Generator, expression: exp.DateStrToDate) -> str:
     return self.sql(exp.cast(expression.this, exp.DType.DATE))
 
@@ -2163,9 +2258,17 @@ def trim_sql(self: Generator, expression: exp.Trim, default_trim_type: str = "")
 
 
 def concat_to_dpipe_sql(self: Generator, expression: exp.Concat) -> str:
-    return self.sql(
-        reduce(lambda x, y: exp.DPipe(this=x, expression=y), self.convert_concat_args(expression))
+    result = reduce(
+        lambda x, y: exp.DPipe(this=x, expression=y), self.convert_concat_args(expression)
     )
+    # A subscript binds tighter than ||, so wrap the chain to subscript the whole concatenation
+    if (
+        isinstance(result, exp.DPipe)
+        and isinstance(expression.parent, exp.Bracket)
+        and expression.arg_key == "this"
+    ):
+        result = exp.paren(result, copy=False)
+    return self.sql(result)
 
 
 def concat_ws_to_dpipe_sql(self: Generator, expression: exp.ConcatWs) -> str:
@@ -2385,11 +2488,12 @@ def is_parse_json(expression: exp.Expr) -> bool:
     )
 
 
-def isnull_to_is_null(args: BuilderArgs) -> exp.Expr:
+def isnull_to_is_null(args: BuilderArgs, negate: bool = False) -> exp.Expr:
     this = seq_get(args, 0)
-    if isinstance(this, (exp.Predicate, exp.Connector, exp.Not)):
+    if isinstance(this, (exp.Predicate, exp.Connector, exp.Not, exp.Escape)):
         this = exp.Paren(this=this)
-    return exp.Paren(this=exp.Is(this=this, expression=exp.null()))
+    is_null = exp.Is(this=this, expression=exp.null())
+    return exp.Paren(this=exp.Not(this=is_null) if negate else is_null)
 
 
 def generatedasidentitycolumnconstraint_sql(
@@ -2422,10 +2526,10 @@ def ts_or_ds_add_cast(expression: exp.TsOrDsAdd) -> exp.TsOrDsAdd:
 
 
 def remove_ts_or_ds_to_date(
-    to_sql: t.Callable[[Generator, exp.Expr], str] | None = None,
+    to_sql: t.Callable[[Generator, F], str] | None = None,
     args: tuple[str, ...] = ("this",),
-) -> t.Callable[[Generator, exp.Func], str]:
-    def func(self: Generator, expression: exp.Func) -> str:
+) -> t.Callable[[Generator, F], str]:
+    def func(self: Generator, expression: F) -> str:
         for arg_key in args:
             arg = expression.args.get(arg_key)
             if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
@@ -2757,7 +2861,7 @@ def filter_array_using_unnest(
         alias = "_u"
     elif isinstance(expression, exp.ArrayRemove):
         alias = "_u"
-        cond = exp.NEQ(this=alias, expression=expression.expression)
+        cond = exp.NEQ(this=exp.column(alias), expression=expression.expression)
     else:
         self.unsupported("Unsupported filter condition")
         return ""
@@ -3048,7 +3152,7 @@ def groupconcat_sql(
     else:
         limit = None
 
-    order = this.find(exp.Order)
+    order = this if isinstance(this, exp.Order) else None
 
     if order and order.this:
         this = order.this.pop()

@@ -433,6 +433,9 @@ x + 3;
 x + (1 + 2);
 x + 3;
 
+SELECT x.a + (x.b + x.a) FROM x;
+SELECT x.a + x.b + x.a FROM x;
+
 (x * 2) * 4 + (1 + 3) + 5;
 x * 8 + 9;
 
@@ -857,7 +860,7 @@ CAST('2018-11-04 01:00:00' AS TIMESTAMPTZ) = CAST('2018-11-04' AS DATE);
 # dialect: duckdb
 # execute: true
 CAST(TIMESTAMPTZ '2024-02-01 00:00:00+00:00' AS DATE) = DATE '2024-02-01';
-CAST('2024-02-01' AS DATE) = CAST(CAST('2024-02-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE);
+CAST(CAST('2024-02-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE) = CAST('2024-02-01' AS DATE);
 
 # dialect: duckdb
 # execute: true
@@ -898,6 +901,26 @@ CAST('1999-01-01' AS DATE);
 
 interval '1' year + date '1998-01-01' + 3 * 7 * 4;
 CAST('1999-01-01' AS DATE) + 84;
+
+# dialect: duckdb
+# execute: true
+DATE '2024-01-31' + (INTERVAL 1 MONTH + INTERVAL 1 MONTH);
+CAST('2024-01-31' AS DATE) + (INTERVAL '1' MONTH + INTERVAL '1' MONTH);
+
+# dialect: duckdb
+# execute: true
+INTERVAL 1 MONTH + INTERVAL 1 MONTH + DATE '2024-01-31';
+INTERVAL '1' MONTH + INTERVAL '1' MONTH + CAST('2024-01-31' AS DATE);
+
+# dialect: duckdb
+# execute: true
+TIMESTAMP '2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 MONTH;
+CAST('2024-03-29 00:00:00' AS TIMESTAMP);
+
+# dialect: duckdb
+# execute: true
+TIMESTAMP '2024-04-01' - DATE '2024-03-31' - INTERVAL 1 MONTH;
+CAST('2024-04-01' AS TIMESTAMP) - CAST('2024-03-31' AS DATE) - INTERVAL '1' MONTH;
 
 date '1998-12-01' - interval '90' foo;
 CAST('1998-12-01' AS DATE) - INTERVAL '90' FOO;
@@ -1031,6 +1054,15 @@ x < 1;
 x < 1 OR x <= 1;
 x <= 1;
 
+1 >= x AND x < 1;
+x < 1;
+
+1 >= x OR x < 1;
+x <= 1;
+
+NOT x > 1.50 AND x < 1.5;
+x < 1.5;
+
 x > 1 AND x > 2;
 x > 2;
 
@@ -1060,6 +1092,15 @@ x > 1;
 
 x > 1 OR x >= 1;
 x >= 1;
+
+1 <= x AND x > 1;
+x > 1;
+
+1 <= x OR x > 1;
+x >= 1;
+
+NOT x < CAST('2024-01-01' AS DATE) OR x > CAST('2024-01-01' AS DATE);
+x >= CAST('2024-01-01' AS DATE);
 
 x > 1 AND x >= 2;
 x >= 2;
@@ -1219,6 +1260,9 @@ FUN() > 0;
 
 RAND() > 0 OR RAND() > 1;
 RAND() > 0 OR RAND() > 1;
+
+CAST(UUID() AS TEXT) > 'a' OR CAST(UUID() AS TEXT) > 'b';
+CAST(UUID() AS TEXT) > 'a' OR CAST(UUID() AS TEXT) > 'b';
 
 CAST(1 AS UINT) >= 0;
 TRUE;
@@ -1781,10 +1825,10 @@ x - INTERVAL 1 DAY = TS_OR_DS_TO_DATE('2021-01-01 00:00:01');
 x = CAST('2021-01-02' AS DATE);
 
 x - INTERVAL 1 HOUR > CAST('2021-01-01' AS DATETIME);
-x > CAST('2021-01-01 01:00:00' AS DATETIME);
+x - INTERVAL '1' HOUR > CAST('2021-01-01' AS DATETIME);
 
 DATETIME_ADD(x, 1, HOUR) < CAST('2021-01-01' AS DATETIME);
-x < CAST('2020-12-31 23:00:00' AS DATETIME);
+DATETIME_ADD(x, 1, HOUR) < CAST('2021-01-01' AS DATETIME);
 
 DATETIME_SUB(x, 1, DAY) >= CAST('2021-01-01' AS DATETIME);
 x >= CAST('2021-01-02 00:00:00' AS DATETIME);

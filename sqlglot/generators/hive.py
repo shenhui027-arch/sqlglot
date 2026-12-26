@@ -247,6 +247,7 @@ def _to_date_sql(self: HiveGenerator, expression: exp.TsOrDsToDate) -> str:
 
 
 class HiveGenerator(generator.Generator):
+    DAYOFWEEK_NAME = "DAYOFWEEK"
     BYTE_STRING_FUNCTION = "UNHEX"
     SELECT_KINDS = ()
     TRY_SUPPORTED = False
@@ -260,6 +261,7 @@ class HiveGenerator(generator.Generator):
     TABLE_HINTS = False
     QUERY_HINTS = False
     INDEX_ON = "ON TABLE"
+    INT_DIV_OPERATOR: str | None = "DIV"
     EXTRACT_ALLOWS_QUOTES = False
     NVL2_SUPPORTED = False
     LAST_DAY_SUPPORTS_DATE_PART = False
@@ -329,7 +331,6 @@ class HiveGenerator(generator.Generator):
         exp.GenerateDateArray: sequence_sql,
         exp.If: if_sql(),
         exp.ILike: no_ilike_sql,
-        exp.IntDiv: lambda self, e: self.binary(e, "DIV"),
         exp.IsNan: rename_func("ISNAN"),
         exp.JSONExtract: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
         exp.JSONExtractScalar: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
@@ -417,7 +418,6 @@ class HiveGenerator(generator.Generator):
         exp.PrimaryKeyColumnConstraint: lambda *_: "PRIMARY KEY",
         exp.WeekOfYear: rename_func("WEEKOFYEAR"),
         exp.DayOfMonth: rename_func("DAYOFMONTH"),
-        exp.DayOfWeek: rename_func("DAYOFWEEK"),
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("LEVENSHTEIN")
         ),
@@ -495,6 +495,14 @@ class HiveGenerator(generator.Generator):
             )
 
         return super().format_time(expression, inverse_time_mapping, inverse_time_trie)
+
+    def is_sql(self, expression: exp.Is) -> str:
+        # A star can expand in ISNULL(t.*), but t.* IS NULL is invalid.
+        this = expression.this
+        if isinstance(this, (exp.Star, exp.Column, exp.Dot)) and this.is_star:
+            return self.func("ISNOTNULL" if expression.args.get("negate") else "ISNULL", this)
+
+        return super().is_sql(expression)
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         this = expression.this

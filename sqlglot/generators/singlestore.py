@@ -44,7 +44,7 @@ class SingleStoreGenerator(MySQLGenerator):
         **{
             k: v
             for k, v in MySQLGenerator.TRANSFORMS.items()
-            if k not in (exp.JSONExtractScalar, exp.CurrentDate)
+            if k not in (exp.JSONExtractScalar, exp.CurrentDate) and k not in exp.PERCENTILES
         },
         exp.TsOrDsToDate: lambda self, e: (
             self.func("TO_DATE", e.this, self.format_time(e))
@@ -178,7 +178,7 @@ class SingleStoreGenerator(MySQLGenerator):
         exp.JSONObject: unsupported_args("null_handling", "unique_keys", "return_type", "encoding")(
             rename_func("JSON_BUILD_OBJECT")
         ),
-        exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} % 7) + 1)",
+        exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} + 5) % 7 + 1)",
         exp.DayOfMonth: rename_func("DAY"),
         exp.Hll: rename_func("APPROX_COUNT_DISTINCT"),
         exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),

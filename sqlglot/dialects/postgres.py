@@ -9,13 +9,23 @@ from sqlglot.typing.postgres import EXPRESSION_METADATA
 
 
 class Postgres(Dialect):
+    FOLD_SUBDAY_DATE_INTERVALS = (exp.Add, exp.Sub)
+    INT_LITERAL_TYPES: tuple[tuple[int | None, exp.DType], ...] = (
+        (-(2**63) - 1, exp.DType.DECIMAL),
+        (-(2**31) - 1, exp.DType.BIGINT),
+        (2**31 - 1, exp.DType.INT),
+        (2**63 - 1, exp.DType.BIGINT),
+        (None, exp.DType.DECIMAL),
+    )
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
     INDEX_OFFSET = 1
     ASCII_ONLY_NORMALIZATION = True
     # Normalizing `x IS NOT NULL` to `NOT x IS NULL` is unsafe due to row values,
     # e.g. `ROW(1, NULL) IS NOT NULL` is false whereas `NOT ROW(1, NULL) IS NULL` is true
     NORMALIZE_NOT_NULL = False
+    NUMBERS_CAN_BE_UNDERSCORE_SEPARATED = True
     TYPED_DIVISION = True
+    LEAST_GREATEST_IGNORES_NULLS = True
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
     NULL_ORDERING = "nulls_are_large"
@@ -30,7 +40,9 @@ class Postgres(Dialect):
     TABLESAMPLE_SIZE_IS_PERCENT = True
     TABLES_REFERENCEABLE_AS_COLUMNS = True
     OUTER_COLUMNS_SHADOW_TABLE_ALIASES = True
-    EXTRACT_DATE_PART_MAPPING = {"ISOWEEK": "WEEK"}
+    EXTRACT_DATE_PART_MAPPING = {"ISOWEEK": "WEEK", "DEC": "DECADE"}
+    # PostgreSQL 14 changed EXTRACT's return type from double precision to numeric.
+    EXTRACT_DECIMAL_MIN_VERSION = (14,)
 
     DEFAULT_FUNCTIONS_COLUMN_NAMES = {
         exp.ExplodingGenerateSeries: "generate_series",

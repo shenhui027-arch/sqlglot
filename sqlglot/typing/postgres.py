@@ -3,16 +3,20 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA, annotate_int_as_double
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    annotate_int_as_double,
+    annotate_signed_integer_literal,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 
 def _annotate_extract(self: TypeAnnotator, expression: exp.Extract) -> exp.Expr:
-    # PostgreSQL 14 changed EXTRACT's return type from double precision to numeric.
-    if expression.args.get("date_part") or (
-        self.dialect.version < (14,) and self.dialect == "postgres"
+    if (
+        expression.args.get("date_part")
+        or self.dialect.version < self.dialect.EXTRACT_DECIMAL_MIN_VERSION
     ):
         return self._set_type(expression, exp.DType.DOUBLE)
     return self._set_type(expression, exp.DType.DECIMAL)
@@ -42,6 +46,9 @@ def _annotate_add_sub(self: TypeAnnotator, expression: exp.Add | exp.Sub) -> exp
 
 EXPRESSION_METADATA = {
     **EXPRESSION_METADATA,
+    exp.Div: {"annotator": lambda self, e: self._annotate_div(e, coerce_integer_operands=True)},
+    exp.Literal: {"annotator": annotate_signed_integer_literal},
+    exp.Neg: {"annotator": annotate_signed_integer_literal},
     **{
         expr_type: {"returns": exp.DType.INT}
         for expr_type in {

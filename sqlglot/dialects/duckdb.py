@@ -10,15 +10,20 @@ from sqlglot.dialects.dialect import (
     UsingColumnOrder,
 )
 from sqlglot.generators.duckdb import DuckDBGenerator, WS_CONTROL_CHARS_TO_DUCK  # noqa: F401
+from sqlglot.helper import is_int
+from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.parsers.duckdb import DuckDBParser
 from sqlglot.tokens import TokenType
 from sqlglot.typing.duckdb import EXPRESSION_METADATA
 
 
 class DuckDB(Dialect):
+    FOLD_SUBDAY_DATE_INTERVALS = (exp.Add, exp.Sub)
     NULL_ORDERING = "nulls_are_last"
+    LEAST_GREATEST_IGNORES_NULLS = True
     SUPPORTS_USER_DEFINED_TYPES = True
     INDEX_OFFSET = 1
+    LAMBDA_INDEX_TYPE = exp.DType.BIGINT
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
     SUPPORTS_ORDER_BY_ALL = True
@@ -39,6 +44,27 @@ class DuckDB(Dialect):
     USING_COLUMN_ORDER = UsingColumnOrder.IN_PLACE
     REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL = False
     REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY = True
+    INT_LITERAL_TYPES = (
+        (-(2**127) - 1, exp.DType.BIGNUM),
+        (-(2**63) - 1, exp.DType.INT128),
+        (-(2**31), exp.DType.BIGINT),  # DuckDB reads 2147483648 as BIGINT before negation.
+        (2**31 - 1, exp.DType.INT),
+        (2**63 - 1, exp.DType.BIGINT),
+        (2**127 - 1, exp.DType.INT128),
+        (2**128 - 1, exp.DType.UINT128),
+        (None, exp.DType.BIGNUM),
+    )
+    COERCES_TO = {
+        **TypeAnnotator.COERCES_TO,
+        exp.DType.INT128: TypeAnnotator.COERCES_TO[exp.DType.BIGINT] | {exp.DType.BIGNUM},
+        exp.DType.UINT128: exp.DataType.FLOAT_TYPES | {exp.DType.BIGNUM},
+        exp.DType.FLOAT: TypeAnnotator.COERCES_TO[exp.DType.FLOAT] | {exp.DType.BIGNUM},
+        exp.DType.BIGNUM: {exp.DType.DOUBLE},
+    }
+    for _dtype in exp.DataType.SIGNED_INTEGER_TYPES & TypeAnnotator.COERCES_TO.keys():
+        COERCES_TO[_dtype] = COERCES_TO[_dtype] | {exp.DType.INT128, exp.DType.BIGNUM}
+    for _dtype in exp.DataType.UNSIGNED_INTEGER_TYPES - {exp.DType.UINT128}:
+        COERCES_TO[_dtype] = {exp.DType.UINT128, exp.DType.BIGNUM}
 
     # https://duckdb.org/docs/sql/introduction.html#creating-a-new-table
     NORMALIZATION_STRATEGY = NormalizationStrategy.CASE_INSENSITIVE
@@ -81,11 +107,27 @@ class DuckDB(Dialect):
 
     def to_json_path(self, path: exp.Expr | None) -> exp.Expr | None:
         if isinstance(path, exp.Literal):
+            path_text = path.name
+            # Unprefixed strings name a single key, so dots and brackets are literal.
+            if path.is_string and path_text and not path_text.startswith(("$", "/")):
+                if is_int(path_text):
+                    return path
+
+                return exp.JSONPath(
+                    expressions=[
+                        exp.JSONPathRoot(),
+                        exp.JSONPathKey(
+                            this=exp.JSONPathWildcard()
+                            if path_text == "*" and self.version < (2, 0, 1)
+                            else path_text
+                        ),
+                    ]
+                )
+
             # DuckDB also supports the JSON pointer syntax, where every path starts with a `/`.
             # Additionally, it allows accessing the back of lists using the `[#-i]` syntax.
             # This check ensures we'll avoid trying to parse these as JSON paths, which can
             # either result in a noisy warning or in an invalid representation of the path.
-            path_text = path.name
             if path_text.startswith("/") or "[#" in path_text:
                 return path
 

@@ -19,9 +19,8 @@ from sqlglot.errors import (
     highlight_sql,
     merge_errors,
 )
-from sqlglot.expressions import apply_index_offset
 from sqlglot.helper import ensure_list, i64, seq_get
-from sqlglot.optimizer.scope import find_in_scope
+from sqlglot.optimizer.scope import walk_in_scope
 from sqlglot.time import format_time
 from sqlglot.tokens import Token, Tokenizer, TokenType
 from sqlglot.trie import TrieResult, in_trie, new_trie
@@ -32,6 +31,7 @@ if t.TYPE_CHECKING:
     from sqlglot._typing import BuilderArgs, E
     from sqlglot.dialects.dialect import Dialect, DialectType
     from sqlglot.expressions import ExpOrStr
+    from sqlglot.schema import Schema
 
     T = t.TypeVar("T")
     TCeilFloor = t.TypeVar("TCeilFloor", exp.Ceil, exp.Floor)
@@ -48,9 +48,21 @@ TEXTS_TYPE = t.Union[tuple[str, ...], list[str], t.AbstractSet[str], t.Mapping[s
 TIME_ZONE_RE: Pattern[str] = re.compile(r":.*?[a-zA-Z\+\-]")
 
 
+def build_with_arity(expr_type: type[exp.Func], arity: int) -> t.Callable[[BuilderArgs], exp.Expr]:
+    # Other arities stay anonymous, e.g. a UDF that shares the function's name
+    def _builder(args: BuilderArgs) -> exp.Expr:
+        if len(args) == arity:
+            return expr_type.from_arg_list(args)
+        return exp.Anonymous(this=expr_type.sql_name(), expressions=args)
+
+    return _builder
+
+
 def build_var_map(args: BuilderArgs) -> exp.StarMap | exp.VarMap:
-    if len(args) == 1 and args[0].is_star:
-        return exp.StarMap(this=args[0])
+    if len(args) % 2:
+        if len(args) == 1 and args[0].is_star:
+            return exp.StarMap(this=args[0])
+        raise ParseError("Map constructors require an even number of arguments")
 
     keys: list[ExpOrStr] = []
     values: list[ExpOrStr] = []
@@ -82,16 +94,36 @@ def build_array_sort_nulls_last(args: BuilderArgs) -> exp.ArraySort:
     )
 
 
+def build_st_geogfromgeojson(args: BuilderArgs) -> exp.StGeogFromGeoJson:
+    make_valid = seq_get(args, 1)
+    if isinstance(make_valid, exp.Kwarg) and make_valid.name.lower() == "make_valid":
+        make_valid = make_valid.expression
+    return exp.StGeogFromGeoJson(this=seq_get(args, 0), make_valid=make_valid)
+
+
 def binary_range_parser(
     expr_type: Type[exp.Expr], reverse_args: bool = False
 ) -> t.Callable[[Parser, exp.Expr | None], exp.Expr | None]:
     def _parse_binary_range(self: Parser, this: exp.Expr | None) -> exp.Expr | None:
-        expression = self._parse_bitwise()
+        expression = self._parse_range_rhs()
         if reverse_args:
             this, expression = expression, this
         return self._parse_escape(self.expression(expr_type(this=this, expression=expression)))
 
     return _parse_binary_range
+
+
+def build_arg_max_or_min_with_nulls(
+    func: type[exp.ArgMax] | type[exp.ArgMin],
+) -> t.Callable[[BuilderArgs], exp.ArgMax | exp.ArgMin]:
+    return lambda args: func.from_arg_list(args).set_kwargs({"include_nulls": True})
+
+
+def parse_distinct_arg_functions(*names: str) -> dict[str, t.Callable]:
+    return {
+        name: lambda self, name=name: self.FUNCTIONS[name](self._parse_distinct_args())
+        for name in names
+    }
 
 
 def build_logarithm(args: BuilderArgs, dialect: Dialect) -> exp.Func:
@@ -199,6 +231,15 @@ def build_coalesce(
     args: BuilderArgs, is_nvl: bool | None = None, is_null: bool | None = None
 ) -> exp.Coalesce:
     return exp.Coalesce(this=seq_get(args, 0), expressions=args[1:], is_nvl=is_nvl, is_null=is_null)
+
+
+def build_date_from_parts(args: BuilderArgs) -> exp.DateFromParts:
+    return exp.DateFromParts(
+        year=seq_get(args, 0),
+        month=seq_get(args, 1),
+        day=seq_get(args, 2),
+        allow_overflow=True,
+    )
 
 
 def build_locate_strposition(args: BuilderArgs) -> exp.StrPosition:
@@ -348,6 +389,34 @@ class IsPredicatePrecedence(Enum):
     LOW = auto()
 
 
+def _list_replacements(
+    siblings: list[exp.Expr], stars: list[bool], current: list[t.Any]
+) -> dict[int, exp.Expr]:
+    """Maps positions in a list argument to the nodes that took their place after qualification."""
+    # Siblings that are still in the list anchor the alignment. Between two anchors, only a star
+    # can change the number of nodes, so a position is matched from a side without one.
+    positions = {id(node): j for j, node in enumerate(current)}
+    anchors = [(i, positions[id(node)]) for i, node in enumerate(siblings) if id(node) in positions]
+    replacements = {}
+    lo, lo_current = -1, -1
+    for hi, hi_current in (*anchors, (len(siblings), len(current))):
+        gap = range(lo + 1, hi)
+        star_positions = [i for i in gap if stars[i]]
+        for i in gap:
+            j = None
+            if not star_positions:
+                if hi - lo == hi_current - lo_current:
+                    j = lo_current + i - lo
+            elif i < star_positions[0]:
+                j = lo_current + i - lo
+            elif i > star_positions[-1]:
+                j = hi_current - (hi - i)
+            if j is not None and lo_current < j < hi_current:
+                replacements[i] = current[j]
+        lo, lo_current = hi, hi_current
+    return replacements
+
+
 class Parser:
     """
     Parser consumes a list of tokens produced by the Tokenizer and produces a parsed syntax tree.
@@ -363,6 +432,8 @@ class Parser:
             Default: 3
         max_nodes: Maximum number of AST nodes to prevent memory exhaustion.
             Set to -1 (default) to disable the check.
+        schema: Optional source schema used to infer expression types
+            after parsing each statement.
     """
 
     __slots__ = (
@@ -371,6 +442,7 @@ class Parser:
         "max_errors",
         "max_nodes",
         "dialect",
+        "schema",
         "sql",
         "errors",
         "_tokens",
@@ -405,7 +477,10 @@ class Parser:
         "ARRAY_INTERSECTION": lambda args: exp.ArrayIntersect(expressions=args),
         "ARRAY_PREPEND": build_array_prepend,
         "ARRAY_REMOVE": build_array_remove,
+        "ARRAY_UNION": build_with_arity(exp.ArrayUnion, 2),
         "COUNT": lambda args: exp.Count(this=seq_get(args, 0), expressions=args[1:], big_int=True),
+        "MAP_VALUES": build_with_arity(exp.MapValues, 1),
+        "ZIP_WITH": build_with_arity(exp.ZipWith, 3),
         "CONCAT": lambda args, dialect: exp.Concat(
             expressions=args,
             safe=not dialect.STRICT_STRING_CONCAT,
@@ -420,6 +495,9 @@ class Parser:
         "DATE_TO_DATE_STR": lambda args: exp.Cast(
             this=seq_get(args, 0),
             to=exp.DataType(this=exp.DType.TEXT),
+        ),
+        **dict.fromkeys(
+            exp.DayOfWeek.sql_names(), lambda args: exp.DayOfWeek(this=seq_get(args, 0))
         ),
         "GENERATE_DATE_ARRAY": lambda args: exp.GenerateDateArray(
             start=seq_get(args, 0),
@@ -464,6 +542,7 @@ class Parser:
             if len(args) != 2
             else exp.ScopeResolution(this=seq_get(args, 0), expression=seq_get(args, 1))
         ),
+        "ST_GEOGFROMGEOJSON": build_st_geogfromgeojson,
         "STRPOS": exp.StrPosition.from_arg_list,
         "CHARINDEX": lambda args: build_locate_strposition(args),
         "INSTR": exp.StrPosition.from_arg_list,
@@ -979,7 +1058,7 @@ class Parser:
         TokenType.OR: exp.Or,
     }
 
-    EQUALITY: t.ClassVar = {
+    EQUALITY: t.ClassVar[dict[TokenType, type[exp.Binary]]] = {
         TokenType.EQ: exp.EQ,
         TokenType.NEQ: exp.NEQ,
         TokenType.NULLSAFE_EQ: exp.NullSafeEQ,
@@ -992,7 +1071,7 @@ class Parser:
         TokenType.LTE: exp.LTE,
     }
 
-    BITWISE: t.ClassVar = {
+    BITWISE: t.ClassVar[dict[TokenType, t.Callable[..., exp.Expr]]] = {
         TokenType.AMP: exp.BitwiseAnd,
         TokenType.CARET: exp.BitwiseXor,
         TokenType.PIPE: exp.BitwiseOr,
@@ -1255,12 +1334,7 @@ class Parser:
             ),
             token,
         ),
-        TokenType.HEX_STRING: lambda self, token: self.expression(
-            exp.HexString(
-                this=token.text, is_integer=self.dialect.HEX_STRING_IS_INTEGER_TYPE or None
-            ),
-            token,
-        ),
+        TokenType.HEX_STRING: lambda self, token: self._parse_hex_string(token),
         TokenType.NUMBER: lambda self, token: self.expression(
             exp.Literal(this=token.text, is_string=False), token
         ),
@@ -1330,7 +1404,9 @@ class Parser:
         "WHERE": lambda self, query: query.where(self._parse_where(), copy=False),
     }
 
-    PROPERTY_PARSERS: t.ClassVar[dict[str, t.Callable]] = {
+    # Any, not Callable: mypyc 2.5 compiles each lambda of a dict of Callables with the
+    # signature mypy infers for all of them, which drops `**kwargs` from those that take it.
+    PROPERTY_PARSERS: t.ClassVar[dict[str, t.Any]] = {
         "ALLOWED_VALUES": lambda self: self.expression(
             exp.AllowedValuesProperty(expressions=self._parse_csv(self._parse_primary))
         ),
@@ -1590,15 +1666,10 @@ class Parser:
 
     KEY_VALUE_DEFINITIONS: t.ClassVar = (exp.Alias, exp.EQ, exp.PropertyEQ, exp.Slice)
 
+    EXTRACT_FUNCTIONS: t.ClassVar[dict[str, t.Callable[[list], exp.Expr]]] = {}
+
     FUNCTION_PARSERS: t.ClassVar[dict[str, t.Callable]] = {
-        **{
-            name: lambda self: self._parse_distinct_arg_function(exp.ArgMax)
-            for name in exp.ArgMax.sql_names()
-        },
-        **{
-            name: lambda self: self._parse_distinct_arg_function(exp.ArgMin)
-            for name in exp.ArgMin.sql_names()
-        },
+        **parse_distinct_arg_functions(*exp.ArgMax.sql_names(), *exp.ArgMin.sql_names()),
         "CAST": lambda self: self._parse_cast(self.STRICT_CAST),
         "CEIL": lambda self: self._parse_ceil_floor(exp.Ceil),
         "CONVERT": lambda self: self._parse_convert(self.STRICT_CAST),
@@ -1629,7 +1700,6 @@ class Parser:
     }
 
     QUERY_MODIFIER_PARSERS: t.ClassVar = {
-        TokenType.MATCH_RECOGNIZE: lambda self: ("match", self._parse_match_recognize()),
         TokenType.PREWHERE: lambda self: ("prewhere", self._parse_prewhere()),
         TokenType.WHERE: lambda self: ("where", self._parse_where()),
         TokenType.GROUP_BY: lambda self: ("group", self._parse_group()),
@@ -1886,7 +1956,13 @@ class Parser:
 
     SECURITY_PROPERTY_KEYWORDS: t.ClassVar = {"DEFINER", "INVOKER", "NONE"}
 
-    MODIFIABLES: t.ClassVar = (exp.Query, exp.Table, exp.TableFromRows, exp.Values)
+    MODIFIABLES: t.ClassVar = (
+        exp.Query,
+        exp.Table,
+        exp.TableFromRows,
+        exp.Values,
+        exp.MatchRecognize,
+    )
 
     STRICT_CAST: t.ClassVar = True
 
@@ -1917,6 +1993,9 @@ class Parser:
     # Whether string aliases are supported `SELECT COUNT(*) 'count'`
     STRING_ALIASES: t.ClassVar = False
 
+    # Set this when the source default differs from GroupConcat's implicit comma.
+    STRING_AGG_DEFAULT_SEPARATOR: t.ClassVar[str | None] = None
+
     # Whether query modifiers such as LIMIT are attached to the UNION node (vs its right operand)
     MODIFIERS_ATTACHED_TO_SET_OP: t.ClassVar = True
     SET_OP_MODIFIERS: t.ClassVar = {"order", "limit", "offset", "sort", "distribute", "cluster"}
@@ -1934,15 +2013,19 @@ class Parser:
     # path (x:y.z, e.g. Snowflake) or each colon extracts from the previous result (e.g. Databricks)
     COLON_CHAIN_IS_SINGLE_EXTRACT: t.ClassVar = True
 
-    # Whether or not a VALUES keyword needs to be followed by '(' to form a VALUES clause.
-    # If this is True and '(' is not found, the keyword will be treated as an identifier
+    # Whether or not a VALUES keyword needs to be followed by VALUES_CLAUSE_START_TOKENS, e.g. '(',
+    # to form a VALUES clause. If this is True and none is found, the keyword is an identifier
     VALUES_FOLLOWED_BY_PAREN: t.ClassVar = True
+
+    VALUES_CLAUSE_START_TOKENS: t.ClassVar[frozenset] = frozenset({TokenType.L_PAREN})
 
     # Whether implicit unnesting is supported, e.g. SELECT 1 FROM y.z AS z, z.a (Redshift)
     SUPPORTS_IMPLICIT_UNNEST: t.ClassVar = False
 
     # Whether TABLE name can be used as shorthand for SELECT * FROM name.
     SUPPORTS_TABLE_QUERY: t.ClassVar = False
+
+    SUPPORTS_GROUP_BY_AUTO: t.ClassVar = False
 
     # Whether field names can be digit-prefixed, e.g. data.144A_FLAG or data.144 (BigQuery)
     SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES: t.ClassVar = False
@@ -1982,6 +2065,13 @@ class Parser:
     # to say, JOIN operators happen before comma operators. This is not the case in some dialects, such
     # as BigQuery, where all joins have the same precedence.
     JOINS_HAVE_EQUAL_PRECEDENCE: t.ClassVar = False
+
+    # Whether CROSS and NATURAL joins can consume an ON or USING clause.
+    SUPPORTS_CROSS_NATURAL_JOIN_CONDITIONS: t.ClassVar = True
+
+    # Whether a MATCH_RECOGNIZE that follows a join reads the joined relations, e.g. whether
+    # a CROSS JOIN b MATCH_RECOGNIZE (...) reads `a CROSS JOIN b` rather than `b`
+    MATCH_RECOGNIZE_APPLIES_TO_JOINS: t.ClassVar = False
 
     # Whether TIMESTAMP <literal> can produce a zone-aware timestamp
     ZONE_AWARE_TIMESTAMP_CONSTRUCTOR: t.ClassVar = False
@@ -2033,12 +2123,19 @@ class Parser:
         max_errors: int = 3,
         max_nodes: int = -1,
         dialect: DialectType = None,
+        *,
+        schema: dict[str, object] | Schema | None = None,
     ):
         self.error_level: ErrorLevel = error_level or ErrorLevel.IMMEDIATE
         self.error_message_context: int = error_message_context
         self.max_errors: int = max_errors
         self.max_nodes: int = max_nodes
         self.dialect: t.Any = _resolve_dialect(dialect)
+        self.schema: Schema | None = None
+        if schema is not None:
+            from sqlglot.schema import ensure_schema
+
+            self.schema = ensure_schema(schema, dialect=self.dialect)
         self.sql: str = ""
         self.errors: list[ParseError] = []
         self._tokens: list[Token] = []
@@ -2168,7 +2265,7 @@ class Parser:
     def _find_sql(self, start: Token, end: Token) -> str:
         return self.sql[start.start : end.end + 1]
 
-    def raise_error(self, message: str, token: Token = SENTINEL_NONE) -> None:
+    def _make_error(self, message: str, token: Token = SENTINEL_NONE) -> ParseError:
         token = token or self._curr or self._prev or Token.string("")
         formatted_sql, start_context, highlight, end_context = highlight_sql(
             sql=self.sql,
@@ -2177,7 +2274,7 @@ class Parser:
         )
         formatted_message = f"{message}. Line {token.line}, Col: {token.col}.\n  {formatted_sql}"
 
-        error = ParseError.new(
+        return ParseError.new(
             formatted_message,
             description=message,
             line=token.line,
@@ -2187,6 +2284,8 @@ class Parser:
             end_context=end_context,
         )
 
+    def raise_error(self, message: str, token: Token = SENTINEL_NONE) -> None:
+        error = self._make_error(message, token)
         if self.error_level == ErrorLevel.IMMEDIATE:
             raise error
 
@@ -2264,6 +2363,9 @@ class Parser:
                 return self._parse(parser, raw_tokens, sql)
             except ParseError as e:
                 e.errors[0]["into_expression"] = expression_type
+                if isinstance(e.__cause__, RecursionError):
+                    raise
+
                 errors.append(e)
 
         raise ParseError(
@@ -2373,7 +2475,89 @@ class Parser:
 
         self._chunks = chunks
 
-        return self._parse_batch_statements(parse_method=parse_method, sep_first_statement=False)
+        try:
+            statements = self._parse_batch_statements(
+                parse_method=parse_method, sep_first_statement=False
+            )
+        except RecursionError as e:
+            error = self._make_error("Maximum recursion depth exceeded while parsing")
+            # mypyc drops the explicit cause in `raise ... from ...`.
+            error.__cause__ = e
+            raise error
+
+        schema = self.schema
+        if schema is not None:
+            from sqlglot.optimizer.annotate_types import annotate_types
+            from sqlglot.optimizer.qualify import qualify
+
+            for statement in statements:
+                if statement is None:
+                    continue
+
+                # Types are inferred on a qualified copy and carried back to the matching nodes,
+                # so the schema only adds type information and the parsed SQL stays as written
+                copy = statement.copy()
+                # Columns in the same list argument share one snapshot of its original nodes
+                lists: dict[tuple[int, str], tuple[list[exp.Expr], list[bool]]] = {}
+                nodes = []
+                for node, twin in zip(statement.walk(), copy.walk()):
+                    parent, arg_key = twin.parent, twin.arg_key
+                    if isinstance(twin, exp.Column) and parent and arg_key:
+                        value = parent.args.get(arg_key)
+                        if isinstance(value, list) and (id(parent), arg_key) not in lists:
+                            lists[(id(parent), arg_key)] = (
+                                list(value),
+                                [sibling.is_star for sibling in value],
+                            )
+                    nodes.append((node, twin, twin.this, parent, arg_key, twin.index))
+                qualified = qualify(
+                    copy,
+                    dialect=self.dialect,
+                    schema=schema,
+                    identify=False,
+                    validate_qualify_columns=False,
+                    sql=sql,
+                    max_nodes=self.max_nodes,
+                )
+                annotate_types(qualified, schema=schema)
+
+                # Qualify edits nodes in place or replaces them. A node still in the qualified
+                # tree keeps its meaning, except a column whose `this` changed: it was reused as
+                # the root of a struct field lookup. A column that was replaced, e.g. an expanded
+                # alias or a struct field turned into a Dot, is represented by what took its place.
+                # Anything else is left untyped, since a missing type is safer than a wrong one.
+                in_tree = {id(n) for n in qualified.walk()}
+                mappings: dict[tuple[int, str], dict[int, exp.Expr]] = {}
+                for node, twin, this, parent, arg_key, index in nodes:
+                    typed: exp.Expr | None = None
+                    if id(twin) in in_tree and (
+                        not isinstance(twin, exp.Column) or twin.this is this
+                    ):
+                        typed = twin
+                    elif (
+                        isinstance(node, exp.Column)
+                        and not node.is_star
+                        and parent is not None
+                        and arg_key
+                        and id(parent) in in_tree
+                    ):
+                        current = parent.args.get(arg_key)
+                        key = (id(parent), arg_key)
+                        if isinstance(current, exp.Expr):
+                            typed = current
+                        elif isinstance(current, list) and key in lists and index is not None:
+                            if key not in mappings:
+                                mappings[key] = _list_replacements(*lists[key], current)
+                            typed = mappings[key].get(index)
+
+                        # A literal can be a generated ordinal, e.g. in GROUP BY, not the value
+                        if isinstance(typed, exp.Literal):
+                            typed = None
+
+                    if typed is not None and typed._type is not None:
+                        node._type = typed._type
+
+        return statements
 
     def _warn_unsupported(self) -> None:
         if self._tokens_size <= 1:
@@ -4160,6 +4344,9 @@ class Parser:
                 alias = this.args["alias"].pop()
                 this = exp.Table(this=this, alias=alias)
 
+            if table and this and "joins" not in this.arg_types:
+                this = self._parse_table_joins(this)
+
             this = self._parse_query_modifiers(self._parse_set_operations(this))
 
         return this
@@ -4493,6 +4680,9 @@ class Parser:
         if self._curr.text.upper() == "START" and self._next.text.upper() == "WITH":
             return None
 
+        if self._can_parse_insert():
+            return None
+
         any_token = self._match(TokenType.ALIAS)
         alias = (
             self._parse_id_var(any_token=any_token, tokens=alias_tokens or self.TABLE_ALIAS_TOKENS)
@@ -4533,10 +4723,21 @@ class Parser:
         )
 
     def _implicit_unnests_to_explicit(self, this: E) -> E:
+        joins = this.args.get("joins")
+
+        # Normalization can change names, but not the number of table parts.
+        if not joins or not any(
+            isinstance(join.this, exp.Table)
+            and not join.args.get("on")
+            and len(join.this.parts) > 1
+            for join in joins
+        ):
+            return this
+
         from sqlglot.optimizer.normalize_identifiers import normalize_identifiers as _norm
 
         refs = {_norm(this.args["from_"].this.copy(), dialect=self.dialect).alias_or_name}
-        for i, join in enumerate(this.args.get("joins") or []):
+        for join in joins:
             table = join.this
             normalized_table = table.copy()
             normalized_table.meta["maybe_column"] = True
@@ -4567,8 +4768,7 @@ class Parser:
 
     def _parse_query_modifiers(self, this):
         if isinstance(this, self.MODIFIABLES):
-            for join in self._parse_joins():
-                this.append("joins", join)
+            this = self._parse_table_joins(this)
             for lateral in iter(self._parse_lateral, None):
                 this.append("laterals", lateral)
 
@@ -4706,9 +4906,16 @@ class Parser:
             )
         )
 
-    def _parse_match_recognize(self) -> exp.MatchRecognize | None:
+    def _parse_match_recognize_subset(self) -> exp.EQ:
+        this = self._parse_id_var()
+        self._match(TokenType.EQ)
+        return self.expression(
+            exp.EQ(this=this, expression=exp.Tuple(expressions=self._parse_wrapped_id_vars()))
+        )
+
+    def _parse_match_recognize(self, this: exp.Expr) -> exp.Expr:
         if not self._match(TokenType.MATCH_RECOGNIZE):
-            return None
+            return this
 
         self._match_l_paren()
 
@@ -4778,6 +4985,12 @@ class Parser:
         else:
             pattern = None
 
+        subset = (
+            self._parse_csv(self._parse_match_recognize_subset)
+            if self._match_text_seq("SUBSET")
+            else None
+        )
+
         define = (
             self._parse_csv(self._parse_name_as_expression)
             if self._match_text_seq("DEFINE")
@@ -4788,14 +5001,17 @@ class Parser:
 
         return self.expression(
             exp.MatchRecognize(
+                this=this,
                 partition_by=partition,
                 order=order,
                 measures=measures,
                 rows=rows,
                 after=after,
                 pattern=pattern,
+                subset=subset,
                 define=define,
                 alias=self._parse_table_alias(),
+                sample=self._parse_table_sample(),
             )
         )
 
@@ -4882,6 +5098,18 @@ class Parser:
 
         return self._parse_wrapped_csv(_parse_column_as_identifier, optional=True)
 
+    def _parse_array_join_expression(
+        self, alias_tokens: t.Collection[TokenType] | None
+    ) -> exp.Expr | None:
+        this = self._parse_assignment()
+        if this is None:
+            self.raise_error("Expected expression in ARRAY JOIN")
+
+        alias = self._parse_table_alias(alias_tokens)
+        if alias:
+            return self.expression(exp.Alias(this=this, alias=alias.this), comments=alias.comments)
+        return this
+
     def _parse_join(
         self,
         skip_join_token: bool = False,
@@ -4916,13 +5144,16 @@ class Parser:
         if not skip_join_token and not join and not outer_apply and not cross_apply:
             return None
 
-        kwargs: dict[str, t.Any] = {
-            "this": self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
-        }
-        if kind and kind.token_type == TokenType.ARRAY and self._match(TokenType.COMMA):
-            kwargs["expressions"] = self._parse_csv(
-                lambda: self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
-            )
+        if kind and kind.token_type == TokenType.ARRAY:
+            expressions = self._parse_csv(lambda: self._parse_array_join_expression(alias_tokens))
+            kwargs: dict[str, t.Any] = {
+                "this": seq_get(expressions, 0),
+                "expressions": expressions[1:],
+            }
+        else:
+            kwargs = {
+                "this": self._parse_table(parse_bracket=parse_bracket, alias_tokens=alias_tokens)
+            }
 
         if method:
             kwargs["method"] = method.text.upper()
@@ -4936,9 +5167,12 @@ class Parser:
         if self._match(TokenType.MATCH_CONDITION):
             kwargs["match_condition"] = self._parse_wrapped(self._parse_comparison)
 
-        if self._match(TokenType.ON):
+        accepts_condition = self.SUPPORTS_CROSS_NATURAL_JOIN_CONDITIONS or (
+            kwargs.get("kind") != "CROSS" and kwargs.get("method") != "NATURAL"
+        )
+        if accepts_condition and self._match(TokenType.ON):
             kwargs["on"] = self._parse_disjunction()
-        elif self._match(TokenType.USING):
+        elif accepts_condition and self._match(TokenType.USING):
             kwargs["using"] = self._parse_using_identifiers()
         elif (
             not method
@@ -4957,7 +5191,9 @@ class Parser:
                 joins = None
                 self._retreat(index)
 
-            kwargs["this"].set("joins", joins if joins else None)
+            if joins:
+                for nested_join in joins:
+                    kwargs["this"] = self._append_table_join(kwargs["this"], nested_join)
 
         kwargs["pivots"] = self._parse_pivots()
 
@@ -5279,27 +5515,22 @@ class Parser:
 
                 self._retreat(index)
 
-        if stream := self._parse_stream():
-            return stream
-
-        if lateral := self._parse_lateral():
-            return lateral
-
-        if unnest := self._parse_unnest():
-            return unnest
+        if relation := self._parse_stream() or self._parse_lateral() or self._parse_unnest():
+            source = self._parse_match_recognize(relation)
+            return self._parse_table_joins(source, alias_tokens=alias_tokens) if joins else source
 
         if values := self._parse_derived_table_values():
             values.set("pivots", self._parse_pivots())
-            return values
+            source = self._parse_match_recognize(values)
+            return self._parse_table_joins(source, alias_tokens=alias_tokens) if joins else source
 
         if subquery := self._parse_select(table=True, consume_pipe=consume_pipe):
             if not subquery.args.get("pivots"):
                 subquery.set("pivots", self._parse_pivots())
-            if joins:
-                for join in self._parse_joins():
-                    subquery.append("joins", join)
-            return subquery
+            source = self._parse_match_recognize(subquery)
+            return self._parse_table_joins(source) if joins else source
 
+        source_token = self._prev.token_type
         bracket = parse_bracket and self._parse_bracket(None)
         bracket = self.expression(exp.Table(this=bracket)) if bracket else None
 
@@ -5378,10 +5609,6 @@ class Parser:
         if not self.dialect.ALIAS_POST_VERSION:
             this.set("version", self._parse_version())
 
-        if joins:
-            for join in self._parse_joins(alias_tokens=alias_tokens):
-                this.append("joins", join)
-
         if self._match_pair(TokenType.WITH, TokenType.ORDINALITY):
             this.set("ordinality", True)
             this.set("alias", self._parse_table_alias())
@@ -5395,8 +5622,21 @@ class Parser:
                     table_from_rows.set(arg, this.args.get(arg))
 
             this = table_from_rows
+        elif (
+            isinstance(this, exp.Table)
+            and isinstance(this.this, exp.VectorSearch)
+            # DML and parenthesized joins need the wrapper to own their aliases and joins.
+            and not joins
+            and source_token in (TokenType.FROM, TokenType.JOIN, TokenType.COMMA)
+            and not any(v for k, v in this.args.items() if k not in ("this", "alias"))
+        ):
+            vector_search = this.this
+            vector_search.set("alias", this.args.get("alias"))
+            vector_search.add_comments(this.pop_comments())
+            this = vector_search
 
-        return this
+        this = self._parse_match_recognize(this)
+        return self._parse_table_joins(this, alias_tokens=alias_tokens) if joins else this
 
     def _parse_version(self) -> exp.Version | None:
         for phrase, this in self.VERSION_PHRASES.items():
@@ -5500,6 +5740,7 @@ class Parser:
         )
 
     def _parse_derived_table_values(self, allow_value_synonym: bool = False) -> exp.Values | None:
+        index = self._index
         is_derived = self._match_pair(TokenType.L_PAREN, TokenType.VALUES)
         if not is_derived and not (
             # ClickHouse's `FORMAT Values` is equivalent to `VALUES`
@@ -5513,8 +5754,9 @@ class Parser:
         expressions = self._parse_csv(self._parse_value)
         alias = self._parse_table_alias()
 
-        if is_derived:
-            self._match_r_paren()
+        if is_derived and not self._match(TokenType.R_PAREN):
+            self._retreat(index)
+            return None
 
         return self.expression(
             exp.Values(expressions=expressions, alias=alias or self._parse_table_alias())
@@ -5595,6 +5837,67 @@ class Parser:
         self, alias_tokens: t.Collection[TokenType] | None = None
     ) -> t.Iterator[exp.Join]:
         return iter(lambda: self._parse_join(alias_tokens=alias_tokens), None)
+
+    def _parse_table_joins(
+        self, this: exp.Expr, alias_tokens: t.Collection[TokenType] | None = None
+    ) -> exp.Expr:
+        for join in self._parse_joins(alias_tokens=alias_tokens):
+            this = self._append_table_join(this, join)
+
+            if self.MATCH_RECOGNIZE_APPLIES_TO_JOINS:
+                this = self._match_recognize_joins(this, join)
+
+        return this
+
+    def _append_table_join(self, relation: exp.Expr, join: exp.Join) -> exp.Expr:
+        if "joins" not in relation.arg_types:
+            # Keep the VALUES alias before PIVOT so its columns are visible to the pivot.
+            moves_alias = (
+                isinstance(relation, exp.VectorSearch)
+                or (isinstance(relation, exp.Values) and not relation.args.get("pivots"))
+                or (isinstance(relation, exp.Lateral) and isinstance(relation.this, exp.Subquery))
+            )
+            alias = relation.args.get("alias") if moves_alias else None
+            relation = exp.Table(this=relation, alias=alias and alias.pop())
+
+        relation.append("joins", join)
+        return relation
+
+    def _match_recognize_binds_to_join(self, join: exp.Join) -> bool:
+        return any(join.args.get(k) for k in exp.Join.QUALIFIERS)
+
+    def _match_recognize_joins(self, this: exp.Expr, join: exp.Join) -> exp.Expr:
+        match: exp.Expr | None = None
+        if isinstance(join.this, exp.MatchRecognize) and self._match_recognize_binds_to_join(join):
+            match = join.this
+            join.set("this", match.this)
+        elif self._curr.token_type != TokenType.MATCH_RECOGNIZE:
+            return this
+
+        joins = this.args["joins"]
+
+        start = len(joins)
+        while start and any(joins[start - 1].args.get(k) for k in exp.Join.QUALIFIERS):
+            start -= 1
+
+        parent = joins[start - 1] if start else this.args.get("from_")
+        relation = this
+        if parent:
+            relation = parent.this
+            this.set("joins", joins[:start] or None)
+            for joined in joins[start:]:
+                relation = self._append_table_join(relation, joined)
+
+        if match:
+            match.set("this", relation)
+        else:
+            match = self._parse_match_recognize(relation)
+
+        if parent:
+            parent.set("this", match)
+            return this
+
+        return match
 
     def _parse_unpivot_columns(self) -> exp.UnpivotColumns | None:
         if not self._match(TokenType.INTO):
@@ -5833,21 +6136,15 @@ class Parser:
         elif self._match(TokenType.DISTINCT):
             elements["all"] = False
 
+        parse_elements = True
         while True:
             # Stop before consuming modifier tokens like LIMIT, OFFSET and WINDOW,
             # which are also valid identifiers
             if self._match_set(self.QUERY_MODIFIER_TOKENS, advance=False):
                 break
 
-            elements["expressions"].extend(
-                self._parse_csv(
-                    lambda: (
-                        self._parse_grouping_sets()
-                        or self._parse_cube_or_rollup()
-                        or self._parse_disjunction()
-                    )
-                )
-            )
+            if parse_elements:
+                elements["expressions"].extend(self._parse_csv(self._parse_grouping_element))
 
             before_with_index = self._index
 
@@ -5867,7 +6164,17 @@ class Parser:
                 self._retreat(before_with_index)
                 break
 
+            parse_elements = self._match(TokenType.COMMA)
+
         return self.expression(exp.Group(**elements), comments=comments)  # type: ignore
+
+    def _parse_grouping_element(self) -> exp.Expr | None:
+        if self.SUPPORTS_GROUP_BY_AUTO and self._match_text_seq("AUTO"):
+            return self.expression(exp.Var(this="AUTO"))
+
+        return (
+            self._parse_grouping_sets() or self._parse_cube_or_rollup() or self._parse_disjunction()
+        )
 
     def _parse_cube_or_rollup(self, with_prefix: bool = False) -> exp.Cube | exp.Rollup | None:
         if self._match(TokenType.CUBE):
@@ -6140,6 +6447,12 @@ class Parser:
             result = False
 
         return result
+
+    def _can_parse_insert(self) -> bool:
+        return self._curr.token_type == TokenType.INSERT and self._next.token_type in (
+            TokenType.INTO,
+            TokenType.OVERWRITE,
+        )
 
     def _can_parse_named_window(self) -> bool:
         # `WINDOW` is in ID_VAR_TOKENS so it could be mistakenly consumed as an implicit alias.
@@ -6554,7 +6867,21 @@ class Parser:
             this = self.expression(exp.In(this=this, unnest=unnest))
         elif self._match_set((TokenType.L_PAREN, TokenType.L_BRACKET)):
             matched_l_paren = self._prev.token_type == TokenType.L_PAREN
-            expressions = self._parse_csv(lambda: self._parse_select_or_expression(alias=alias))
+
+            if matched_l_paren and self._is_values_identifier():
+                index = self._index
+                expressions = self._try_parse(
+                    lambda: self._parse_csv(lambda: self._parse_select_or_expression(alias=alias))
+                )
+                if (
+                    not expressions
+                    or self._curr.token_type != TokenType.R_PAREN
+                    or any(isinstance(e, exp.SetOperation) for e in expressions)
+                ):
+                    self._retreat(index)
+                    expressions = self._parse_csv(self._parse_select)
+            else:
+                expressions = self._parse_csv(lambda: self._parse_select_or_expression(alias=alias))
 
             if len(expressions) == 1 and isinstance(query := expressions[0], exp.Query):
                 this = self.expression(
@@ -6572,6 +6899,9 @@ class Parser:
 
         return this
 
+    def _parse_range_rhs(self) -> exp.Expr | None:
+        return self._parse_bitwise()
+
     def _parse_between(self, this: exp.Expr | None) -> exp.Between:
         # Preserve grouping when BETWEEN is rewritten into comparisons.
         if isinstance(this, (exp.Is, exp.NullSafeEQ, exp.NullSafeNEQ)):
@@ -6583,9 +6913,9 @@ class Parser:
         elif self._match_text_seq("ASYMMETRIC"):
             symmetric = False
 
-        low = self._parse_bitwise()
+        low = self._parse_range_rhs()
         self._match(TokenType.AND)
-        high = self._parse_bitwise()
+        high = self._parse_range_rhs()
 
         return self.expression(exp.Between(this=this, low=low, high=high, symmetric=symmetric))
 
@@ -6643,16 +6973,17 @@ class Parser:
             except ValueError:
                 self.raise_error(f"Invalid numeric interval literal: {this.name!r}")
         elif this and this.is_string:
-            parts = exp.INTERVAL_STRING_RE.findall(this.name)
-            if parts and unit:
+            match = exp.INTERVAL_STRING_RE.search(this.name)
+            if unit and match:
                 # Unconsume the eagerly-parsed unit, since the real unit was part of the string
                 unit = None
                 self._retreat(unit_index)
 
-            if len(parts) == 1:
-                this = exp.Literal.string(parts[0][0])
-                unit = self.expression(exp.Var(this=parts[0][1].upper()))
-                fraction_in_string = "." in parts[0][0]
+            if match and match[0] == this.name:
+                sign, value, unit_name = match.groups()
+                this = exp.Literal.string(f"-{value}" if sign == "-" else value)
+                unit = self.expression(exp.Var(this=unit_name.upper()))
+                fraction_in_string = "." in value
 
         if self.INTERVAL_SPANS and self._match_text_seq("TO"):
             unit = self.expression(
@@ -7351,12 +7682,7 @@ class Parser:
 
     def _parse_column_reference(self) -> exp.Expr | None:
         this = self._parse_field()
-        if (
-            not this
-            and self._match(TokenType.VALUES, advance=False)
-            and self.VALUES_FOLLOWED_BY_PAREN
-            and (not self._next or self._next.token_type != TokenType.L_PAREN)
-        ):
+        if not this and self._is_values_identifier():
             this = self._parse_id_var()
 
         if isinstance(this, exp.Identifier):
@@ -8404,7 +8730,9 @@ class Parser:
             )
         )
 
-    def _parse_bracket_key_value(self, is_map: bool = False) -> exp.Expr | None:
+    def _parse_bracket_key_value(
+        self, is_map: bool = False, is_subscript: bool = False
+    ) -> exp.Expr | None:
         return self._parse_slice(self._parse_alias(self._parse_disjunction(), explicit=True))
 
     def _parse_odbc_datetime_literal(self) -> exp.Expr:
@@ -8442,8 +8770,16 @@ class Parser:
         ):
             return self._parse_odbc_datetime_literal()
 
+        constructor_type = self.ARRAY_CONSTRUCTORS.get(this.name.upper()) if this else None
         expressions = self._parse_csv(
-            lambda: self._parse_bracket_key_value(is_map=bracket_kind == TokenType.L_BRACE)
+            lambda: self._parse_bracket_key_value(
+                is_map=bracket_kind == TokenType.L_BRACE,
+                is_subscript=(
+                    bracket_kind == TokenType.L_BRACKET
+                    and this is not None
+                    and constructor_type is None
+                ),
+            )
         )
 
         if bracket_kind == TokenType.L_BRACKET and not self._match(TokenType.R_BRACKET):
@@ -8463,7 +8799,6 @@ class Parser:
                 exp.Array, args=expressions, bracket_kind=bracket_kind, dialect=self.dialect
             )
         else:
-            constructor_type = self.ARRAY_CONSTRUCTORS.get(this.name.upper())
             if constructor_type:
                 return build_array_constructor(
                     constructor_type,
@@ -8472,12 +8807,10 @@ class Parser:
                     dialect=self.dialect,
                 )
 
-            expressions = apply_index_offset(
-                this, expressions, -self.dialect.INDEX_OFFSET, dialect=self.dialect
-            )
-            this = self.expression(
-                exp.Bracket(this=this, expressions=expressions), comments=this.pop_comments()
-            )
+            bracket = exp.Bracket(this=this, expressions=expressions)
+            if self.dialect.INDEX_OFFSET:
+                bracket.set("source_offset", self.dialect.INDEX_OFFSET)
+            this = self.expression(bracket, comments=this.pop_comments())
 
         self._add_comments(this)
         return self._parse_bracket(this)
@@ -8564,16 +8897,28 @@ class Parser:
             )
         )
 
-    def _parse_extract(self) -> exp.Extract | exp.Anonymous:
-        this = self._parse_function() or self._parse_var_or_string(upper=True)
+    def _parse_extract(self) -> exp.Expr:
+        if self._curr.token_type in (
+            TokenType.IDENTIFIER,
+            TokenType.BYTE_STRING,
+        ) and not exp.SAFE_IDENTIFIER_RE.fullmatch(self._curr.text):
+            this = self._parse_identifier() or self._parse_primary()
+        else:
+            this = self._parse_function() or self._parse_var_or_string(upper=True)
 
-        if self._match(TokenType.FROM):
-            return self.expression(exp.Extract(this=this, expression=self._parse_bitwise()))
-
-        if not self._match(TokenType.COMMA):
+        if not self._match_set((TokenType.FROM, TokenType.COMMA)):
             self.raise_error("Expected FROM or comma after EXTRACT", self._prev)
 
-        return self.expression(exp.Extract(this=this, expression=self._parse_bitwise()))
+        expression = self._parse_bitwise()
+        if expression and isinstance(this, (exp.Var, exp.Literal)):
+            func = self.EXTRACT_FUNCTIONS.get(this.name.upper())
+            if func:
+                return self.expression(func([expression]), comments=this.pop_comments())
+
+        return self._build_extract(this, expression)
+
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        return self.expression(exp.Extract(this=part, expression=value))
 
     def _parse_table_argument(self, table_token: Token | None = None) -> exp.Expr | None:
         if table_token is None and self._match(TokenType.TABLE):
@@ -8703,6 +9048,9 @@ class Parser:
             self._match(TokenType.ALL)
             args = self._parse_csv(self._parse_disjunction)  # type: ignore
 
+        if len(args) == 1 and self.STRING_AGG_DEFAULT_SEPARATOR is not None:
+            args.append(exp.Literal.string(self.STRING_AGG_DEFAULT_SEPARATOR))
+
         if self._match_text_seq("ON", "OVERFLOW"):
             # trino: LISTAGG(expression [, separator] [ON OVERFLOW overflow_behavior])
             if self._match_text_seq("ERROR"):
@@ -8732,6 +9080,7 @@ class Parser:
         # Checks if we can parse an order clause: WITHIN GROUP (ORDER BY <order_by_expression_list> [ASC | DESC]).
         # This is done "manually", instead of letting _parse_window parse it into an exp.WithinGroup node, so that
         # the STRING_AGG call is parsed like in MySQL / SQLite and can thus be transpiled more easily to them.
+        comments = self._prev_comments
         if not self._match_text_seq("WITHIN", "GROUP"):
             self._retreat(index)
             return self.validate_expression(exp.GroupConcat.from_arg_list(args), args)
@@ -8744,7 +9093,8 @@ class Parser:
                 this=self._parse_order(this=seq_get(args, 0)),
                 separator=seq_get(args, 1),
                 on_overflow=on_overflow,
-            )
+            ),
+            comments=comments,
         )
 
     def _parse_convert(self, strict: bool, safe: bool | None = None) -> exp.Expr | None:
@@ -9179,7 +9529,19 @@ class Parser:
         #   and Snowflake chose to do the same for familiarity
         #   https://docs.snowflake.com/en/sql-reference/functions/first_value.html#usage-notes
         if isinstance(this, exp.AggFunc):
-            ignore_respect = find_in_scope(this, exp.IgnoreNulls, exp.RespectNulls)
+            ignore_respect = next(
+                (
+                    node
+                    for node in walk_in_scope(
+                        this,
+                        prune=lambda node: (
+                            node is not this and isinstance(node, (exp.AggFunc, exp.Window))
+                        ),
+                    )
+                    if isinstance(node, (exp.IgnoreNulls, exp.RespectNulls))
+                ),
+                None,
+            )
 
             if ignore_respect and ignore_respect is not this:
                 ignore_respect.replace(ignore_respect.this)
@@ -9287,7 +9649,7 @@ class Parser:
 
         # WINDOW is in ID_VAR_TOKENS, so it can be consumed as an implicit alias. Detect the
         # named-window clause shape (`WINDOW <ident> AS (...)`) and avoid swallowing it.
-        if self._can_parse_named_window():
+        if self._can_parse_named_window() or self._can_parse_insert():
             return this
 
         any_token = self._match(TokenType.ALIAS)
@@ -9346,6 +9708,14 @@ class Parser:
         output = exp.to_identifier(self._prev.text, quoted=True)
         output.update_positions(self._prev)
         return output
+
+    def _parse_hex_string(self, token: Token) -> exp.Expr:
+        return self.expression(
+            exp.HexString(
+                this=token.text, is_integer=self.dialect.HEX_STRING_IS_INTEGER_TYPE or None
+            ),
+            token,
+        )
 
     def _parse_number(self) -> exp.Expr | None:
         if self._match_set(self.NUMERIC_PARSERS):
@@ -9471,6 +9841,13 @@ class Parser:
                 self._next.token_type in self.ID_VAR_TOKENS
                 or self._next.token_type == TokenType.ONLY
             )
+        )
+
+    def _is_values_identifier(self) -> bool:
+        return (
+            self.VALUES_FOLLOWED_BY_PAREN
+            and self._curr.token_type == TokenType.VALUES
+            and self._next.token_type not in self.VALUES_CLAUSE_START_TOKENS
         )
 
     def _parse_select_or_expression(self, alias: bool = False) -> exp.Expr | None:
@@ -9674,6 +10051,10 @@ class Parser:
         if self._match(TokenType.COMMENT):
             return self.expression(
                 exp.AlterColumn(this=column, comment=self._parse_string(), exists=exists or None)
+            )
+        if self._match_text_seq("UNSET", "COMMENT"):
+            return self.expression(
+                exp.AlterColumn(this=column, unset_comment=True, exists=exists or None)
             )
         if self._match_text_seq("DROP", "NOT", "NULL"):
             return self.expression(
@@ -10768,6 +11149,9 @@ class Parser:
         )
 
     def _parse_distinct_arg_function(self, func: type[F], distinct_index: int = 0) -> F:
+        return func.from_arg_list(self._parse_distinct_args(distinct_index))
+
+    def _parse_distinct_args(self, distinct_index: int = 0) -> list[exp.Expr | None]:
         is_distinct = self._match(TokenType.DISTINCT)
         if not is_distinct:
             self._match(TokenType.ALL)
@@ -10780,7 +11164,7 @@ class Parser:
         if is_distinct and target:
             args[distinct_index] = self.expression(exp.Distinct(expressions=[target]))
 
-        return func.from_arg_list(args)
+        return args
 
     def _identifier_expression(
         self, token: Token | None = None, quoted: bool | None = None

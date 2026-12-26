@@ -44,6 +44,14 @@ null;
 UNKNOWN;
 
 # dialect: spark
+DATE '2024-01-31' + INTERVAL '1 01' DAY TO HOUR;
+TIMESTAMP;
+
+# dialect: spark
+DATE '2024-01-31' + INTERVAL '1-1' YEAR TO MONTH;
+DATE;
+
+# dialect: spark
 null;
 NULL;
 
@@ -245,9 +253,25 @@ DECIMAL;
 EXTRACT(SECOND FROM TIMESTAMP '2020-06-01 12:34:56.5');
 DOUBLE;
 
+# dialect: postgres, version=14
+EXTRACT(SECOND FROM TIMESTAMP '2020-06-01 12:34:56.5');
+DECIMAL;
+
 # dialect: postgres
 DATE_PART('year', x);
 DOUBLE;
+
+# dialect: postgres, version=14
+DATE_PART('second', TIMESTAMP '2020-06-01 12:34:56.5');
+DOUBLE;
+
+# dialect: materialize, version=0.100
+EXTRACT(SECOND FROM TIMESTAMP '2020-06-01 12:34:56.5');
+DECIMAL;
+
+# dialect: risingwave, version=2
+EXTRACT(SECOND FROM TIMESTAMP '2020-06-01 12:34:56.5');
+DECIMAL;
 
 # dialect: redshift
 DATE_PART(second, TIMESTAMP '2020-06-01 12:34:56.5');
@@ -389,6 +413,10 @@ FLOAT64;
 # dialect: bigquery
 IF(1 = 1, CAST(1 AS BIGNUMERIC) * 1.5, CAST(2 AS BIGNUMERIC));
 BIGNUMERIC;
+
+# dialect: duckdb, version=2.0.0
+APPROX_QUANTILE(CAST('2019-01-10 02:03:04' AS TIMESTAMP_S), 0.5);
+TIMESTAMP;
 
 # dialect: duckdb
 CAST('2019-01-10' AS DATE) AT TIME ZONE 'UTC';

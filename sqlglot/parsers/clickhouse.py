@@ -6,6 +6,7 @@ from collections import deque
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
+    build_array_lambda_func,
     build_date_delta,
     build_formatted_time,
     build_json_extract_path,
@@ -43,6 +44,30 @@ def _build_count_if(args: list) -> exp.CountIf | exp.CombinedAggFunc:
     return exp.CombinedAggFunc(this="countIf", expressions=args)
 
 
+def _build_date_diff(args: list) -> exp.DateDiff:
+    if len(args) < 3:
+        return exp.DateDiff.from_arg_list(args)
+
+    unit = args[0]
+    name = unit.name.upper()
+    # U and US are microsecond aliases only in strings. Quoted identifiers are always columns.
+    if unit.is_string or (
+        isinstance(unit, exp.Column)
+        and not unit.table
+        and not unit.this.quoted
+        and name not in ("U", "US")
+    ):
+        if mapped := DATE_DIFF_UNIT_MAPPING.get(name):
+            unit = exp.var(mapped)
+
+    diff = exp.DateDiff(
+        this=args[2], expression=args[1], zone=seq_get(args, 3), date_part_boundary=True
+    )
+    # TimeUnit would otherwise turn an unqualified column into a Var.
+    diff.set("unit", unit)
+    return diff
+
+
 def _build_str_to_date(args: list) -> exp.Cast | exp.Anonymous:
     if len(args) == 3:
         return exp.Anonymous(this="STR_TO_DATE", expressions=args)
@@ -66,10 +91,14 @@ def _build_array_sort(name: str, asc: bool) -> t.Callable[[list], exp.Func]:
     )
 
 
-def _build_without_extra_args(expr_type: type[exp.Func], name: str) -> t.Callable[[list], exp.Func]:
-    # The optional mode / timezone arguments have no counterpart in expr_type
+def _build_without_extra_args(
+    expr_type: type[exp.Func], name: str, *, allow_empty: bool = True
+) -> t.Callable[[list], exp.Func]:
+    # The shared expression only represents the single-argument form.
     return lambda args: (
-        expr_type(this=args[0]) if len(args) == 1 else exp.Anonymous(this=name, expressions=args)
+        exp.Anonymous(this=name, expressions=args)
+        if len(args) > 1 or (allow_empty and not args)
+        else expr_type.from_arg_list(args)
     )
 
 
@@ -89,20 +118,6 @@ def _build_split(exp_class: Type[E]) -> t.Callable[[list], E]:
     )
 
 
-def _build_array_lambda_func(
-    exp_class: Type[E], name: str
-) -> t.Callable[[list], E | exp.Anonymous]:
-    def _builder(args: list) -> E | exp.Anonymous:
-        # Other dialects can't express arrayMap((x, y) -> x + y, arr1, arr2), which
-        # iterates over multiple arrays at once, so we keep it as an anonymous function
-        if len(args) > 2:
-            return exp.Anonymous(this=name, expressions=args)
-
-        return exp_class(this=seq_get(args, 1), expression=seq_get(args, 0))
-
-    return _builder
-
-
 # Skip the 'week' unit since ClickHouse's toStartOfWeek
 # uses an extra mode argument to specify the first day of the week
 TIMESTAMP_TRUNC_UNITS = {
@@ -115,6 +130,25 @@ TIMESTAMP_TRUNC_UNITS = {
     "MONTH",
     "QUARTER",
     "YEAR",
+}
+
+# https://clickhouse.com/docs/sql-reference/functions/date-time-functions#dateDiff
+DATE_DIFF_UNIT_MAPPING = {
+    alias: unit
+    for unit, abbreviations in {
+        "NANOSECOND": ("NS",),
+        "MICROSECOND": ("US", "U"),
+        "MILLISECOND": ("MS",),
+        "SECOND": ("SS", "S"),
+        "MINUTE": ("MI", "N"),
+        "HOUR": ("HH", "H"),
+        "DAY": ("DD", "D"),
+        "WEEK": ("WK", "WW"),
+        "MONTH": ("MM", "M"),
+        "QUARTER": ("QQ", "Q"),
+        "YEAR": ("YYYY", "YY"),
+    }.items()
+    for alias in (unit, f"{unit}S", *abbreviations)
 }
 
 
@@ -276,6 +310,11 @@ class ClickHouseParser(parser.Parser):
     OPTIONAL_ALIAS_TOKEN_CTE = False
     JOINS_HAVE_EQUAL_PRECEDENCE = True
 
+    UNARY_PARSERS = {
+        **parser.Parser.UNARY_PARSERS,
+        TokenType.PLUS: lambda self: self._parse_unary_plus(),
+    }
+
     FUNCTIONS = {
         **{
             k: v
@@ -297,14 +336,14 @@ class ClickHouseParser(parser.Parser):
         "ARRAYDISTINCT": exp.ArrayDistinct.from_arg_list,
         "ARRAYEXCEPT": exp.ArrayExcept.from_arg_list,
         "ARRAYSUM": exp.ArraySum.from_arg_list,
-        "ARRAYMAX": exp.ArrayMax.from_arg_list,
-        "ARRAYMIN": exp.ArrayMin.from_arg_list,
+        "ARRAYMAX": _build_without_extra_args(exp.ArrayMax, "arrayMax", allow_empty=False),
+        "ARRAYMIN": _build_without_extra_args(exp.ArrayMin, "arrayMin", allow_empty=False),
         "ARRAYREVERSE": exp.ArrayReverse.from_arg_list,
         "ARRAYREVERSESORT": _build_array_sort("arrayReverseSort", asc=False),
         "ARRAYSLICE": exp.ArraySlice.from_arg_list,
         "ARRAYSORT": _build_array_sort("arraySort", asc=True),
-        "ARRAYFILTER": _build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
-        "ARRAYMAP": _build_array_lambda_func(exp.Transform, "arrayMap"),
+        "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
+        "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,
         "COUNTIF": _build_count_if,
@@ -314,8 +353,9 @@ class ClickHouseParser(parser.Parser):
         "VERSION": exp.CurrentVersion.from_arg_list,
         "DATE_ADD": build_date_delta(exp.DateAdd, default_unit=None),
         "DATEADD": build_date_delta(exp.DateAdd, default_unit=None),
-        "DATE_DIFF": build_date_delta(exp.DateDiff, default_unit=None, supports_timezone=True),
-        "DATEDIFF": build_date_delta(exp.DateDiff, default_unit=None, supports_timezone=True),
+        **dict.fromkeys(
+            ("DATE_DIFF", "DATEDIFF", "TIMESTAMP_DIFF", "TIMESTAMPDIFF"), _build_date_diff
+        ),
         "DATE_FORMAT": _build_datetime_format(exp.TimeToStr),
         "DATE_SUB": build_date_delta(exp.DateSub, default_unit=None),
         "DATESUB": build_date_delta(exp.DateSub, default_unit=None),
@@ -346,7 +386,10 @@ class ClickHouseParser(parser.Parser):
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMP_ADD": build_date_delta(exp.TimestampAdd, default_unit=None),
         "TIMESTAMPADD": build_date_delta(exp.TimestampAdd, default_unit=None),
-        "TODAYOFWEEK": _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek"),
+        **dict.fromkeys(
+            ("TODAYOFWEEK", "DAYOFWEEK", "DAY_OF_WEEK"),
+            _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek"),
+        ),
         "TOISOWEEK": _build_without_extra_args(exp.WeekOfYear, "toISOWeek"),
         "TOISOYEAR": _build_without_extra_args(exp.YearOfWeekIso, "toISOYear"),
         "TOMONDAY": _build_timestamp_trunc("WEEK"),
@@ -427,10 +470,12 @@ class ClickHouseParser(parser.Parser):
 
     FUNCTION_PARSERS = {
         **{k: v for k, v in parser.Parser.FUNCTION_PARSERS.items() if k != "MATCH"},
+        **dict.fromkeys(("GROUPCONCAT", "GROUP_CONCAT"), lambda self: self._parse_group_concat()),
         "ARRAYJOIN": lambda self: self.expression(exp.Explode(this=self._parse_expression())),
-        "GROUPCONCAT": lambda self: self._parse_group_concat(),
-        "QUANTILE": lambda self: self._parse_quantile(),
-        "MEDIAN": lambda self: self._parse_quantile(),
+        "QUANTILE": lambda self: self._parse_quantile(exp.ApproxQuantile),
+        "QUANTILEEXACT": lambda self: self._parse_quantile(exp.Quantile),
+        "MEDIAN": lambda self: self._parse_quantile(exp.ApproxQuantile),
+        "MEDIANEXACT": lambda self: self._parse_quantile(exp.Quantile),
         "COLUMNS": lambda self: self._parse_columns(),
         "TUPLE": lambda self: exp.Struct.from_arg_list(self._parse_function_args(alias=True)),
         "AND": lambda self: self._parse_connector_function(exp.and_),
@@ -534,6 +579,23 @@ class ClickHouseParser(parser.Parser):
         TokenType.DETACH: lambda self: self._parse_detach(),
     }
 
+    def _parse_unary_plus(self) -> exp.Expr | None:
+        operand = self._parse_unary()
+        if operand and operand.unnest().is_number:
+            return self.expression(exp.Pos(this=operand))
+        return operand
+
+    def _parse_ordered(
+        self, parse_method: t.Callable[[], exp.Expr | None] | None = None
+    ) -> exp.Ordered | None:
+        ordered = super()._parse_ordered(parse_method)
+        if ordered and isinstance(pos := ordered.this.unnest(), exp.Pos):
+            literal = pos.this.unnest()
+            if isinstance(literal, exp.Literal) and literal.is_int and int(literal.this) > 0:
+                # Expose ORDER BY +1 to the optimizer as a positional reference.
+                ordered.set("this", literal)
+        return ordered
+
     def _parse_wrapped_select_or_assignment(self) -> exp.Expr | None:
         return self._parse_wrapped(
             lambda: self._parse_select() or self._parse_assignment(), optional=True
@@ -582,7 +644,7 @@ class ClickHouseParser(parser.Parser):
 
         return dtype
 
-    def _parse_extract(self) -> exp.Extract | exp.Anonymous:
+    def _parse_extract(self) -> exp.Expr:
         index = self._index
         this = self._parse_bitwise()
         if self._match(TokenType.FROM):
@@ -736,6 +798,9 @@ class ClickHouseParser(parser.Parser):
         side = self._prev if self._match_set(self.JOIN_SIDES) else None
         kind = self._prev if self._match_set(self.JOIN_KINDS) else None
 
+        if kind and kind.token_type == TokenType.ARRAY:
+            return method, side or kind_pre, kind
+
         return method, side or kind, kind_pre or kind
 
     def _parse_join(
@@ -747,16 +812,9 @@ class ClickHouseParser(parser.Parser):
         join = super()._parse_join(
             skip_join_token=skip_join_token, parse_bracket=True, alias_tokens=alias_tokens
         )
-        if join:
-            if join.method == "GLOBAL":
-                join.set("method", None)
-                join.set("global_", "GLOBAL")
-
-            # tbl ARRAY JOIN arr <-- this should be a `Column` reference, not a `Table`
-            # https://clickhouse.com/docs/en/sql-reference/statements/select/array-join
-            if join.kind == "ARRAY":
-                for table in join.find_all(exp.Table):
-                    table.replace(table.to_column())
+        if join and join.method == "GLOBAL":
+            join.set("method", None)
+            join.set("global_", "GLOBAL")
 
         return join
 
@@ -836,15 +894,19 @@ class ClickHouseParser(parser.Parser):
                 this = exp.Limit(this=this, expression=limit)
             return self.expression(exp.GroupConcat(this=this, separator=separator))
 
-        # groupConcat(expr)
-        return self.expression(exp.GroupConcat(this=seq_get(args, 0)))
+        # groupConcat([DISTINCT] expr [, sep])
+        this = seq_get(args, 0)
+        separator = seq_get(args, 1)
+        if isinstance(this, exp.Distinct) and len(this.expressions) == 2:
+            separator = this.expressions.pop()
+        return self.expression(exp.GroupConcat(this=this, separator=separator))
 
-    def _parse_quantile(self) -> exp.Quantile:
+    def _parse_quantile(self, expr_type: Type[exp.Quantile]) -> exp.Quantile:
         this = self._parse_lambda()
-        params = self._parse_func_params()
-        if params:
-            return self.expression(exp.Quantile(this=params[0], quantile=this))
-        return self.expression(exp.Quantile(this=this, quantile=exp.Literal.number(0.5)))
+        level = None
+        if self._match_pair(TokenType.R_PAREN, TokenType.L_PAREN):
+            level, this = this, self._parse_lambda()
+        return self.expression(expr_type(this=this, quantile=level or exp.Literal.number(0.5)))
 
     def _parse_wrapped_id_vars(self, optional: bool = False) -> list[exp.Expr]:
         return super()._parse_wrapped_id_vars(optional=True)
@@ -989,7 +1051,7 @@ class ClickHouseParser(parser.Parser):
         self._match(TokenType.EQ)
         if self._match(TokenType.CURRENT_USER):
             return exp.DefinerProperty(this=exp.Var(this=self._prev.text.upper()))
-        return exp.DefinerProperty(this=self._parse_string())
+        return exp.DefinerProperty(this=self._parse_string() or self._parse_id_var())
 
     def _parse_projection_def(self) -> exp.ProjectionDef | None:
         if not self._match(TokenType.PROJECTION):

@@ -65,17 +65,17 @@ class ApproxTopSum(Expression, AggFunc):
 
 
 class ArgMax(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True, "count": False}
+    arg_types = {"this": True, "expression": True, "count": False, "include_nulls": False}
     _sql_names = ["ARG_MAX", "ARGMAX", "MAX_BY"]
 
 
 class ArgMin(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True, "count": False}
+    arg_types = {"this": True, "expression": True, "count": False, "include_nulls": False}
     _sql_names = ["ARG_MIN", "ARGMIN", "MIN_BY"]
 
 
 class ArrayAgg(Expression, AggFunc):
-    arg_types = {"this": True, "nulls_excluded": False}
+    arg_types = {"this": True, "nulls_excluded": False, "null_on_empty": False}
 
 
 class ArrayConcatAgg(Expression, AggFunc):
@@ -143,6 +143,7 @@ class GroupConcat(Expression, AggFunc):
         "separator": False,
         "on_overflow": False,
         "null_separator_is_empty": False,
+        "empty_string_on_empty": False,
     }
 
 

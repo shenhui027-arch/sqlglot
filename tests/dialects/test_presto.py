@@ -453,7 +453,7 @@ class TestPresto(Validator):
                 "duckdb": "ISODOW(CAST('2012-08-08 01:00:00' AS TIMESTAMP))",
             },
             write={
-                "spark": "((DAYOFWEEK(CAST('2012-08-08 01:00:00' AS TIMESTAMP)) % 7) + 1)",
+                "spark": "((DAYOFWEEK(CAST('2012-08-08 01:00:00' AS TIMESTAMP)) + 5) % 7 + 1)",
                 "presto": "DAY_OF_WEEK(CAST('2012-08-08 01:00:00' AS TIMESTAMP))",
                 "duckdb": "ISODOW(CAST('2012-08-08 01:00:00' AS TIMESTAMP))",
             },
@@ -496,7 +496,7 @@ class TestPresto(Validator):
         self.validate_all(
             "SELECT CAST('2012-10-31 00:00:00' AS TIMESTAMP) AT TIME ZONE 'America/Sao_Paulo'",
             write={
-                "bigquery": "SELECT TIMESTAMP(DATETIME(CAST(CAST('2012-10-31 00:00:00' AS DATETIME) AS TIMESTAMP), 'America/Sao_Paulo'))",
+                "bigquery": "SELECT AT_TIMEZONE(CAST('2012-10-31 00:00:00' AS DATETIME), 'America/Sao_Paulo')",
             },
         )
         self.validate_all(
@@ -505,6 +505,52 @@ class TestPresto(Validator):
                 "bigquery": "TIMESTAMP(DATETIME(CAST(x AS TIMESTAMP), 'America/Sao_Paulo'))",
                 "presto": "AT_TIMEZONE(CAST(x AS TIMESTAMP WITH TIME ZONE), 'America/Sao_Paulo')",
             },
+        )
+        self.validate_all(
+            "SELECT CAST(AT_TIMEZONE(WITH_TIMEZONE(col, 'UTC'), 'America/Los_Angeles') AS TIMESTAMP)",
+            write={
+                "presto": "SELECT CAST(AT_TIMEZONE(WITH_TIMEZONE(col, 'UTC'), 'America/Los_Angeles') AS TIMESTAMP)",
+                "trino": "SELECT CAST(AT_TIMEZONE(WITH_TIMEZONE(col, 'UTC'), 'America/Los_Angeles') AS TIMESTAMP)",
+                "bigquery": "SELECT DATETIME(TIMESTAMP(col, 'UTC'), 'America/Los_Angeles')",
+                "duckdb": "SELECT CAST(CAST(col AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles' AS TIMESTAMP)",
+                "postgres": "SELECT CAST(CAST(col AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles' AS TIMESTAMP)",
+            },
+        )
+        self.validate_all(
+            "SELECT WITH_TIMEZONE(CAST('2008-12-25 15:30:00' AS TIMESTAMP), 'America/Los_Angeles')",
+            read={
+                "bigquery": "SELECT TIMESTAMP('2008-12-25 15:30:00', 'America/Los_Angeles')",
+            },
+        )
+        self.validate_all(
+            "SELECT AT_TIMEZONE(WITH_TIMEZONE(col, 'UTC'), 'America/Los_Angeles')",
+            write={
+                "bigquery": "SELECT TIMESTAMP(DATETIME(TIMESTAMP(col, 'UTC'), 'America/Los_Angeles'))",
+            },
+        )
+
+        # Presto's AT TIME ZONE keeps the instant, so a comparison or a zoneless operand stays as is
+        for sql in (
+            "SELECT AT_TIMEZONE(WITH_TIMEZONE(x, 'UTC'), 'America/Los_Angeles') = WITH_TIMEZONE(x, 'UTC')",
+            "SELECT CAST(AT_TIMEZONE(CAST(x AS TIMESTAMP), 'UTC') AS TIMESTAMP)",
+        ):
+            with self.subTest(sql):
+                for dialect in ("bigquery", "duckdb", "postgres"):
+                    with self.assertRaises(UnsupportedError):
+                        self.parse_one(sql).sql(dialect, unsupported_level=ErrorLevel.RAISE)
+
+        with self.assertRaises(UnsupportedError):
+            self.parse_one("SELECT WITH_TIMEZONE(ts, zone)").sql(
+                "postgres", unsupported_level=ErrorLevel.RAISE
+            )
+
+        expression = annotate_types(
+            parse_one("SELECT TIMESTAMP(CAST(s AS STRING), 'UTC')", read="bigquery"),
+            dialect="bigquery",
+        )
+        self.assertEqual(
+            expression.sql("presto"),
+            "SELECT WITH_TIMEZONE(CAST(CAST(s AS VARCHAR) AS TIMESTAMP), 'UTC')",
         )
         self.validate_all(
             "SELECT AT_TIMEZONE(CAST('2012-10-31 00:00' AS TIMESTAMP WITH TIME ZONE), 'America/Sao_Paulo')",
@@ -793,12 +839,12 @@ class TestPresto(Validator):
             exp.func("md5", exp.func("concat", exp.cast("x", "text"), exp.Literal.string("s"))).sql(
                 dialect="presto"
             ),
-            "LOWER(TO_HEX(MD5(TO_UTF8(CONCAT(CAST(x AS VARCHAR), CAST('s' AS VARCHAR))))))",
+            "LOWER(TO_HEX(MD5(CAST(CONCAT(CAST(x AS VARCHAR), CAST('s' AS VARCHAR)) AS VARBINARY))))",
         )
 
         self.assertEqual(
             exp.func("sha2", exp.cast("x", "text"), exp.Literal.number(256)).sql(dialect="presto"),
-            "LOWER(TO_HEX(SHA256(TO_UTF8(CAST(x AS VARCHAR)))))",
+            "LOWER(TO_HEX(SHA256(CAST(CAST(x AS VARCHAR) AS VARBINARY))))",
         )
 
         # native SHA256/SHA512 take and return VARBINARY, so they parse as
@@ -821,16 +867,15 @@ class TestPresto(Validator):
             },
         )
 
-        # string-semantics SHA2 renders hex output like md5_sql does for MD5
         self.validate_all(
-            "SELECT LOWER(TO_HEX(SHA256(x)))",
+            "SELECT LOWER(TO_HEX(SHA256(CAST(x AS VARBINARY))))",
             read={
                 "spark": "SELECT SHA2(x, 256)",
                 "snowflake": "SELECT SHA2(x, 256)",
             },
         )
         self.validate_all(
-            "SELECT LOWER(TO_HEX(SHA512(x)))",
+            "SELECT LOWER(TO_HEX(SHA512(CAST(x AS VARBINARY))))",
             read={
                 "spark": "SELECT SHA2(x, 512)",
                 "snowflake": "SELECT SHA2(x, 512)",
@@ -1354,14 +1399,16 @@ class TestPresto(Validator):
         self.validate_identity("""SELECT JSON_EXTRACT(x, '$["a",""]')""")
         self.validate_identity("""SELECT JSON_EXTRACT(x, '$[""]')""")
 
-        with self.assertLogs(helper_logger):
-            self.validate_all(
-                """SELECT JSON_EXTRACT_SCALAR(TRY(FILTER(CAST(JSON_EXTRACT('{"k1": [{"k2": "{\\"k3\\": 1}", "k4": "v"}]}', '$.k1') AS ARRAY(MAP(VARCHAR, VARCHAR))), x -> x['k4'] = 'v')[1]['k2']), '$.k3')""",
-                write={
-                    "presto": """SELECT JSON_EXTRACT_SCALAR(TRY(FILTER(CAST(JSON_EXTRACT('{"k1": [{"k2": "{\\"k3\\": 1}", "k4": "v"}]}', '$.k1') AS ARRAY(MAP(VARCHAR, VARCHAR))), x -> x['k4'] = 'v')[1]['k2']), '$.k3')""",
-                    "spark": """SELECT GET_JSON_OBJECT(FILTER(FROM_JSON(GET_JSON_OBJECT('{"k1": [{"k2": "{\\\\"k3\\\\": 1}", "k4": "v"}]}', '$.k1'), 'ARRAY<MAP<STRING, STRING>>'), x -> x['k4'] = 'v')[0]['k2'], '$.k3')""",
-                },
-            )
+        query = self.validate_identity(
+            """SELECT JSON_EXTRACT_SCALAR(TRY(FILTER(CAST(JSON_EXTRACT('{"k1": [{"k2": "{\\"k3\\": 1}", "k4": "v"}]}', '$.k1') AS ARRAY(MAP(VARCHAR, VARCHAR))), x -> x['k4'] = 'v')[1]['k2']), '$.k3')"""
+        )
+        with self.assertLogs(generator_logger, level="WARNING") as logs:
+            spark_sql = annotate_types(query, dialect=self.dialect).sql("spark")
+        self.assertIn("Unsupported TRY function", logs.output[0])
+        self.assertEqual(
+            spark_sql,
+            """SELECT GET_JSON_OBJECT(FILTER(FROM_JSON(GET_JSON_OBJECT('{"k1": [{"k2": "{\\\\"k3\\\\": 1}", "k4": "v"}]}', '$.k1'), 'ARRAY<MAP<STRING, STRING>>'), x -> x['k4'] = 'v')[0]['k2'], '$.k3')""",
+        )
 
         self.validate_all(
             "SELECT CAST(JSON '[1,23,456]' AS ARRAY(INTEGER))",
@@ -1501,6 +1548,60 @@ MATCH_RECOGNIZE (
     def test_analyze(self):
         self.validate_identity("ANALYZE tbl")
         self.validate_identity("ANALYZE tbl WITH (prop1=val1, prop2=val2)")
+
+    def test_show(self):
+        self.validate_identity("SHOW CATALOGS").assert_is(exp.Show)
+        self.validate_identity("SHOW CATALOGS LIKE 'p%'")
+        self.validate_identity("SHOW CATALOGS LIKE U&'t?0070ch' UESCAPE '?'").assert_is(exp.Show)
+        self.validate_identity(
+            "SHOW CATALOGS /* trace */ LIKE 't%'", "SHOW CATALOGS LIKE 't%' /* trace */"
+        )
+        self.validate_identity("SHOW SCHEMAS")
+        self.validate_identity("SHOW SCHEMAS LIKE 's%'")
+        self.validate_identity("SHOW TABLES")
+        self.validate_identity("SHOW TABLES FROM s")
+        self.validate_identity("SHOW TABLES FROM c.s LIKE 't%'")
+        self.validate_identity("SHOW COLUMNS FROM c.s.t")
+        self.validate_identity("SHOW COLUMNS FROM tpch.tiny.fetch").assert_is(exp.Show)
+        self.validate_identity("SHOW STATS FOR t")
+        self.validate_identity("show tables from s", "SHOW TABLES FROM s")
+
+        show = self.validate_identity('SHOW SCHEMAS IN "Cat"', 'SHOW SCHEMAS FROM "Cat"')
+        self.assertEqual(show.name, "SCHEMAS")
+        self.assertEqual(show.args["from_"].this, exp.to_identifier("Cat", quoted=True))
+
+        show = self.validate_identity("SHOW TABLES IN c.s", "SHOW TABLES FROM c.s")
+        self.assertEqual(show.args["from_"].sql(), "c.s")
+
+        show = self.validate_identity(
+            'SHOW COLUMNS IN "c"."s"."t"', 'SHOW COLUMNS FROM "c"."s"."t"'
+        )
+        self.assertEqual(show.args["from_"].parts[-1].name, "t")
+
+        show = self.validate_identity("SHOW STATS FOR c.s.t")
+        self.assertEqual(show.name, "STATS")
+        self.assertEqual(show.args["target"].sql(), "c.s.t")
+
+        show = self.validate_identity("SHOW TABLES LIKE 't\\_%' ESCAPE '\\'")
+        self.assertIsInstance(show.args["like"], exp.Escape)
+
+        for sql in (
+            "SHOW FUNCTIONS",
+            "SHOW SESSION",
+            "SHOW CREATE TABLE t",
+            "SHOW STATS FOR (SELECT * FROM t)",
+            "SHOW SCHEMAS FROM c.s",
+            "SHOW SCHEMAS FROM 'tpch'",
+            "SHOW COLUMNS t",
+            "SHOW TABLES LIKE 5",
+            "SHOW TABLES FROM s WHERE x",
+        ):
+            with self.subTest(sql):
+                self.validate_identity(sql, check_command_warning=True)
+
+        with self.assertLogs("sqlglot"):
+            self.validate_identity("SHOW FUNCTIONS LIKE 'abs' /* trace */").assert_is(exp.Command)
+            self.validate_identity("SHOW STATS FOR (SELECT 1) /* trace */").assert_is(exp.Command)
 
     def test_bit_aggs(self):
         self.validate_all(

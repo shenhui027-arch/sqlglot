@@ -2,13 +2,82 @@ from unittest import mock
 
 from sqlglot import ErrorLevel, ParseError, UnsupportedError, exp, parse_one
 from sqlglot.generator import logger as generator_logger
-from sqlglot.helper import logger as helper_logger
 from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.qualify import qualify
 from tests.dialects.test_dialect import Validator
 
 
 class TestDuckDB(Validator):
     dialect = "duckdb"
+
+    def test_list_append_types(self):
+        # Scalar types neither of which coerces into the other have no certain common type
+        for sql, expected in (
+            ("LIST_APPEND([1::INTEGER], 2::BIGINT)", "BIGINT[]"),
+            ("LIST_APPEND([1::INTEGER], 2::UINTEGER)", "UNKNOWN[]"),
+            ("LIST_APPEND([1::BOOLEAN], 2::INTEGER)", "UNKNOWN[]"),
+        ):
+            with self.subTest(sql=sql):
+                expr = annotate_types(self.parse_one(sql), dialect="duckdb")
+                self.assertEqual(expr.type.sql("duckdb"), expected)
+
+    def test_json_path_bare_keys(self):
+        for key, path in (
+            ("a.b", '$."a.b"'),
+            ("[0]", '$."[0]"'),
+            ("a[0]", '$."a[0]"'),
+            ("a[#-1]", '$."a[#-1]"'),
+            (".a", '$.".a"'),
+            ('"a.b"', r'$."\"a.b\""'),
+            ("*", '$."*"'),
+        ):
+            for template, operator in (
+                ("j -> '{key}'", "->"),
+                ("j ->> '{key}'", "->>"),
+                ("JSON_EXTRACT(j, '{key}')", "->"),
+                ("JSON_EXTRACT_PATH(j, '{key}')", "->"),
+                ("JSON_EXTRACT_STRING(j, '{key}')", "->>"),
+                ("JSON_EXTRACT_PATH_TEXT(j, '{key}')", "->>"),
+            ):
+                with self.subTest(key=key, template=template):
+                    postgres_func = (
+                        "JSON_EXTRACT_PATH_TEXT" if operator == "->>" else "JSON_EXTRACT_PATH"
+                    )
+                    self.validate_all(
+                        f"SELECT {template.format(key=key)} FROM t",
+                        write={
+                            "duckdb": f"SELECT j {operator} '{path}' FROM t",
+                            "postgres": f"SELECT {postgres_func}(j, '{key}') FROM t",
+                        },
+                    )
+
+            self.validate_identity(
+                f"SELECT JSON_KEYS(j, '{key}') FROM t",
+                f"SELECT JSON_KEYS(j, '{path}') FROM t",
+            )
+
+        for path in ("$.a.b", "$[0]", "/a.b", "/a/b", "$[#-1]", ""):
+            self.validate_identity(
+                f"SELECT j ->> '{path}' FROM t",
+                f"SELECT j ->> '{path or '$'}' FROM t",
+            )
+
+    def test_json_path_numeric_keys(self):
+        for key in ("0", "-1", "01", "+0", " 0 "):
+            for operator in ("->", "->>"):
+                sql = f"SELECT j {operator} '{key}' FROM t"
+                self.validate_all(sql, write={"duckdb": sql, "postgres": sql})
+
+    def test_json_path_wildcard_version(self):
+        for operator in ("->", "->>"):
+            self.validate_all(
+                f"SELECT j {operator} '$.*' FROM t",
+                read={"duckdb, version=2.0.0": f"SELECT j {operator} '*' FROM t"},
+            )
+            self.validate_all(
+                f"SELECT j {operator} '$.\"*\"' FROM t",
+                read={"duckdb, version=2.0.1": f"SELECT j {operator} '*' FROM t"},
+            )
 
     def test_order_by_all(self):
         self.validate_identity("SELECT ARRAY_AGG(x ORDER BY ALL) FROM t")
@@ -170,6 +239,11 @@ class TestDuckDB(Validator):
                     "(LEAST(CASE WHEN t.start_pos <= 0 THEN 1 ELSE t.start_pos END, "
                     "COALESCE(OCTET_LENGTH(t.haystack), 0) + 1) - 1), 0) END FROM t",
                 )
+
+    def test_arg_min_max(self):
+        for name in ("MIN", "MAX"):
+            self.validate_identity(f"ARG_{name}_NULL(DISTINCT v, ts)")
+            self.validate_identity(f"{name}_BY(v, ts)", f"ARG_{name}(v, ts)")
 
     def test_min_max(self):
         for name, func in (("MIN", exp.Min), ("MAX", exp.Max)):
@@ -735,7 +809,7 @@ class TestDuckDB(Validator):
         self.validate_all(
             "SELECT SUM(X) OVER (ORDER BY x)",
             write={
-                "bigquery": "SELECT SUM(X) OVER (ORDER BY x)",
+                "bigquery": "SELECT SUM(X) OVER (ORDER BY x) FROM (SELECT 1)",
                 "duckdb": "SELECT SUM(X) OVER (ORDER BY x)",
                 "mysql": "SELECT SUM(X) OVER (ORDER BY CASE WHEN x IS NULL THEN 1 ELSE 0 END, x)",
             },
@@ -743,7 +817,7 @@ class TestDuckDB(Validator):
         self.validate_all(
             "SELECT SUM(X) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
             write={
-                "bigquery": "SELECT SUM(X) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
+                "bigquery": "SELECT SUM(X) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (SELECT 1)",
                 "duckdb": "SELECT SUM(X) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
                 "mysql": "SELECT SUM(X) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
             },
@@ -806,7 +880,7 @@ class TestDuckDB(Validator):
                     "bigquery": f"SELECT * FROM t1 WHERE {exists}(SELECT 1 FROM t2 WHERE t1.x = t2.x)",
                     "clickhouse": f"SELECT * FROM t1 {join_type} JOIN t2 ON t1.x = t2.x",
                     "databricks": f"SELECT * FROM t1 {join_type} JOIN t2 ON t1.x = t2.x",
-                    "doris": f"SELECT * FROM t1 WHERE {exists}(SELECT 1 FROM t2 WHERE t1.x = t2.x)",
+                    "doris": f"SELECT * FROM t1 LEFT {join_type} JOIN t2 ON t1.x = t2.x",
                     "drill": f"SELECT * FROM t1 WHERE {exists}(SELECT 1 FROM t2 WHERE t1.x = t2.x)",
                     "duckdb": f"SELECT * FROM t1 {join_type} JOIN t2 ON t1.x = t2.x",
                     "hive": f"SELECT * FROM t1 {join_type} JOIN t2 ON t1.x = t2.x",
@@ -1165,8 +1239,8 @@ class TestDuckDB(Validator):
             "SELECT * FROM t1 WHERE NOT EXISTS(SELECT * FROM t2 WHERE t2.id = t1.id)",
         )
         self.validate_identity("x -> '$.family'")
-        self.validate_identity("SELECT a -> 'it''s' FROM t")
-        self.validate_identity("SELECT a ->> 'it''s' FROM t")
+        self.validate_identity("SELECT a -> 'it''s' FROM t", """SELECT a -> '$."it''s"' FROM t""")
+        self.validate_identity("SELECT a ->> 'it''s' FROM t", """SELECT a ->> '$."it''s"' FROM t""")
         self.validate_identity("CREATE TABLE color (name ENUM('RED', 'GREEN', 'BLUE'))")
         self.validate_identity("SELECT * FROM foo WHERE bar > $baz AND bla = $bob")
         self.validate_identity("SUMMARIZE tbl").assert_is(exp.Summarize)
@@ -1940,6 +2014,7 @@ class TestDuckDB(Validator):
                     "postgres": f"SELECT PERCENTILE_{suffix}(CAST(0.9 AS FLOAT)) "
                     "WITHIN GROUP (ORDER BY x ASC) FROM t",
                 },
+                write={"mysql": UnsupportedError},
             )
         self.validate_all(
             "SELECT QUANTILE_CONT(x, q) FROM t",
@@ -2005,7 +2080,7 @@ class TestDuckDB(Validator):
             "SELECT COUNT_IF(x)",
             write={
                 "duckdb": "SELECT COUNT_IF(x)",
-                "bigquery": "SELECT COUNTIF(x)",
+                "bigquery": "SELECT COUNTIF(x) FROM (SELECT 1)",
             },
         )
 
@@ -2182,7 +2257,13 @@ class TestDuckDB(Validator):
         )
         self.validate_identity("LISTAGG(x, ', ')")
         self.validate_identity("STRING_AGG(x, ', ')", "LISTAGG(x, ', ')")
-        self.validate_identity("STRING_AGG(x, NULL)", "LISTAGG(x, NULL)")
+        self.validate_all(
+            "STRING_AGG(x, NULL)",
+            write={
+                "duckdb": "LISTAGG(x, NULL)",
+                "spark, version=3.5": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), NULL)",
+            },
+        )
 
         self.validate_all(
             "SELECT CONCAT(foo)",
@@ -2211,6 +2292,9 @@ class TestDuckDB(Validator):
             "SELECT PERCENT_RANK( ORDER BY foo) OVER (ORDER BY 1) FROM (SELECT 1 AS foo)"
         )
         self.validate_identity("LIST_COSINE_DISTANCE(x, y)")
+        self.validate_identity(
+            "SELECT [1, 0] <=> [0, 1] < 0.5", "SELECT LIST_COSINE_DISTANCE([1, 0], [0, 1]) < 0.5"
+        )
         self.validate_identity("LIST_DISTANCE(x, y)")
 
         self.validate_identity("SELECT * FROM t LIMIT 10 PERCENT")
@@ -2438,44 +2522,152 @@ class TestDuckDB(Validator):
                 self.validate_all(sql, write={"postgres": UnsupportedError})
 
     def test_array_index(self):
-        with self.assertLogs(helper_logger) as cm:
-            self.validate_all(
-                "SELECT some_arr[1] AS first FROM blah",
-                read={
-                    "bigquery": "SELECT some_arr[0] AS first FROM blah",
-                },
-                write={
-                    "bigquery": "SELECT some_arr[0] AS first FROM blah",
-                    "duckdb": "SELECT some_arr[1] AS first FROM blah",
-                    "presto": "SELECT some_arr[1] AS first FROM blah",
-                },
-            )
-            self.validate_identity(
-                "[x.STRING_SPLIT(' ')[i] FOR x IN ['1', '2', 3] IF x.CONTAINS('1')]"
-            )
-            self.validate_identity("SELECT [4, 5, 6] AS l, [x FOR x, i IN l IF i = 2] AS filtered")
-            self.validate_identity(
-                """SELECT LIST_VALUE(1)[i]""",
-                """SELECT [1][i]""",
-            )
-            self.validate_identity(
-                """{'x': LIST_VALUE(1)[i]}""",
-                """{'x': [1][i]}""",
-            )
-            self.validate_identity(
-                """SELECT LIST_APPLY(RANGE(1, 4), i -> {'f1': LIST_VALUE(1, 2, 3)[i], 'f2': LIST_VALUE(1, 2, 3)[i]})""",
-                "SELECT LIST_APPLY(RANGE(1, 4), LAMBDA i : {'f1': [1, 2, 3][i], 'f2': [1, 2, 3][i]})",
-            )
+        self.validate_all(
+            "SELECT some_arr[1] AS first FROM blah",
+            read={
+                "bigquery": "SELECT some_arr[1] AS first FROM blah",
+            },
+            write={
+                "bigquery": "SELECT some_arr[1] AS first FROM blah",
+                "duckdb": "SELECT some_arr[1] AS first FROM blah",
+                "presto": "SELECT some_arr[1] AS first FROM blah",
+            },
+        )
+        self.validate_identity("[x.STRING_SPLIT(' ')[i] FOR x IN ['1', '2', 3] IF x.CONTAINS('1')]")
+        self.validate_identity("SELECT [4, 5, 6] AS l, [x FOR x, i IN l IF i = 2] AS filtered")
+        self.validate_identity(
+            """SELECT LIST_VALUE(1)[i]""",
+            """SELECT [1][i]""",
+        )
+        self.validate_identity(
+            """{'x': LIST_VALUE(1)[i]}""",
+            """{'x': [1][i]}""",
+        )
+        self.validate_identity(
+            """SELECT LIST_APPLY(RANGE(1, 4), i -> {'f1': LIST_VALUE(1, 2, 3)[i], 'f2': LIST_VALUE(1, 2, 3)[i]})""",
+            "SELECT LIST_APPLY(RANGE(1, 4), LAMBDA i : {'f1': [1, 2, 3][i], 'f2': [1, 2, 3][i]})",
+        )
 
-            self.assertEqual(
-                cm.output,
-                [
-                    "INFO:sqlglot:Applying array index offset (-1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                ],
-            )
+    def test_array_slice(self):
+        for sql in (
+            "SELECT arr[:n] FROM t",
+            "SELECT arr[:n - 1] FROM t",
+            'SELECT arr[:"n"] FROM t',
+            "SELECT arr[:t.n] FROM t",
+            "SELECT arr[:n:2] FROM t",
+            "SELECT arr[$n], arr[:$n] FROM t",
+            "SELECT arr[$1], arr[:$1] FROM t",
+            "SELECT arr[?], arr[:?] FROM t",
+        ):
+            with self.subTest(sql=sql):
+                self.validate_identity(sql)
+
+        self.validate_identity(
+            "SELECT arr[:len(arr) - 1] FROM t",
+            "SELECT arr[:LENGTH(arr) - 1] FROM t",
+        )
+        self.validate_identity(
+            "SELECT list_transform(arr, lambda v, i: arr[:i]) FROM t",
+            "SELECT LIST_TRANSFORM(arr, LAMBDA v, i : arr[:i]) FROM t",
+        )
+
+    def test_array_slice_with_placeholders(self):
+        expression = self.validate_identity(
+            "SELECT COALESCE(:n, 0), arr[:n] FROM t",
+            "SELECT COALESCE($n, 0), arr[:n] FROM t",
+        )
+        self.assertEqual(
+            exp.replace_placeholders(expression, n=2).sql("duckdb"),
+            "SELECT COALESCE(2, 0), arr[:n] FROM t",
+        )
+
+    def test_array_constructor_with_placeholders(self):
+        for sql, expected in (
+            ("SELECT [:n]", "SELECT [2]"),
+            ("SELECT [1, :n]", "SELECT [1, 2]"),
+            ("SELECT ARRAY[:n]", "SELECT [2]"),
+            ("SELECT ARRAY[1, :n]", "SELECT [1, 2]"),
+            ("SELECT [[1, :n], [:n]]", "SELECT [[1, 2], [2]]"),
+            ("SELECT [:n][:n] FROM t", "SELECT [2][:n] FROM t"),
+            ("SELECT [arr[:n], [:n]] FROM t", "SELECT [arr[:n], [2]] FROM t"),
+            ("SELECT arr[:LENGTH([:n])] FROM t", "SELECT arr[:LENGTH([2])] FROM t"),
+        ):
+            with self.subTest(sql=sql):
+                expression = self.parse_one(sql)
+                self.assertEqual(exp.replace_placeholders(expression, n=2).sql("duckdb"), expected)
+
+        expression = self.parse_one("SELECT * FROM READ_PARQUET([:path])")
+        self.assertEqual(
+            exp.replace_placeholders(expression, path="f.parquet").sql("duckdb"),
+            "SELECT * FROM READ_PARQUET(['f.parquet'])",
+        )
+
+    def test_typed_subscripts(self):
+        schema = {"t": {"j": "JSON", "v": "VARIANT", "xs": "INT[]", "i": "INT"}}
+        for sql, dtype in (
+            ("t.j[0]", "JSON"),
+            ('t.j."Foo"', "JSON"),
+            ("t.j['Foo'][0]", "JSON"),
+            ('(t.j."Foo")[0]', "JSON"),
+            ("""CAST('{"Foo":[10,20]}' AS JSON)."Foo"[0]""", "JSON"),
+            ("t.v[1]", "VARIANT"),
+            ('t.v."Foo"[1]', "VARIANT"),
+            ("t.v['Foo']", "VARIANT"),
+            ("t.xs[t.i]", "INT"),
+        ):
+            with self.subTest(sql=sql):
+                query = self.parse_one(f"SELECT {sql} AS result FROM t")
+                qualified = qualify(query, schema=schema, dialect=self.dialect, identify=False)
+                annotated = annotate_types(qualified, schema=schema, dialect=self.dialect)
+                result = annotated.selects[0].this
+                self.assertTrue(result.is_type(dtype))
+                self.assertEqual(result.sql(self.dialect), sql)
+
+    def test_json_list_and_slice_subscripts(self):
+        query = self.parse_one(
+            """WITH t AS (SELECT JSON '{"a":10,"b":20}' AS j)
+            SELECT j[['a','b']], j[['a','b']][1], j[1:2] FROM t"""
+        )
+        query = qualify(query, dialect=self.dialect, identify=False)
+        paths, first, sliced = annotate_types(query, dialect=self.dialect).selects
+        self.assertEqual(paths.type, exp.DataType.build("ARRAY<JSON>"))
+        self.assertTrue(first.is_type(exp.DType.JSON))
+        self.assertTrue(sliced.is_type(exp.DType.VARCHAR))
+        self.assertEqual(first.this.sql("duckdb"), "t.j[['a', 'b']][1]")
+
+    def test_versioned_map_subscripts(self):
+        schema = {"t": {"m": "MAP(INTEGER, INTEGER)"}}
+        for dialect, selects, expected in (
+            ("duckdb", "m[1]", ["INT"]),
+            ("duckdb, version=1.1.3", "m[1], m[1][1]", ["ARRAY<INT>", "INT"]),
+        ):
+            with self.subTest(dialect=dialect):
+                query = parse_one(f"SELECT {selects} FROM t", read=dialect)
+                query = qualify(query, schema=schema, dialect=dialect)
+                values = annotate_types(query, schema=schema, dialect=dialect).selects
+                self.assertEqual(
+                    [v.type for v in values], [exp.DataType.build(t) for t in expected]
+                )
+                if len(values) == 2:
+                    self.assertEqual(values[1].this.sql("spark"), "`t`.`m`[1][0]")
+
+    def test_subscript_offset(self):
+        query = self.parse_one("SELECT t.x[1] FROM t")
+        bracket = query.find(exp.Bracket)
+        for dtype, target, expected in (
+            ("JSON", "bigquery", "t.x[1]"),
+            ("INT[]", "bigquery", "t.x[0]"),
+            ("VARIANT", "snowflake", "t.x[0]"),
+            ("MAP(INT, INT)", "spark", "t.x[1]"),
+        ):
+            with self.subTest(dtype=dtype):
+                annotated = annotate_types(
+                    query.copy(), schema={"t": {"x": dtype}}, dialect=self.dialect
+                )
+                self.assertEqual(annotated.selects[0].sql(target), expected)
+
+        bracket.set("safe", True)
+        self.assertEqual(bracket.sql("presto"), "ELEMENT_AT(t.x, 1)")
 
     def test_spark_array_slice(self):
         source = "SELECT SLICE(SPLIT('abcdef', ''), 2, 4) AS chars"
@@ -2713,6 +2905,26 @@ class TestDuckDB(Validator):
             read={
                 "snowflake": "ARRAY_REMOVE_AT([1, 2, 3], pos)",
             },
+        )
+
+    def test_current_datetime(self):
+        for source in ("SELECT CURRENT_DATETIME", "SELECT CURRENT_DATETIME()"):
+            self.validate_all(
+                "SELECT CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", read={"bigquery": source}
+            )
+        self.validate_all(
+            "SELECT CURRENT_TIMESTAMP AT TIME ZONE 'America/Chicago'",
+            read={"bigquery": "SELECT CURRENT_DATETIME('America/Chicago')"},
+        )
+        for zone in ("+05:30", "UTC+05:30"):
+            self.validate_all(
+                "SELECT CURRENT_TIMESTAMP AT TIME ZONE 'GMT+05:30'",
+                read={"bigquery": f"SELECT CURRENT_DATETIME('{zone}')"},
+            )
+        self.validate_all(
+            r"SELECT CURRENT_TIMESTAMP AT TIME ZONE REGEXP_REPLACE(tz, '^(?:UTC)?([+-])', 'GMT\1') "
+            "FROM (SELECT 'UTC-03:30' AS tz)",
+            read={"bigquery": "SELECT CURRENT_DATETIME(tz) FROM (SELECT 'UTC-03:30' AS tz)"},
         )
 
     def test_time(self):
@@ -3076,6 +3288,12 @@ class TestDuckDB(Validator):
         )
 
         self.validate_all(
+            "SELECT CAST('a' AS TEXT), CAST('b' AS TEXT), CAST('c' AS BLOB)",
+            read={
+                "tsql": "SELECT CAST('a' AS VARCHAR(MAX)), CAST('b' AS NVARCHAR(max)), CAST('c' AS VARBINARY(MAX))",
+            },
+        )
+        self.validate_all(
             "CAST(x AS TIME)",
             read={
                 "duckdb": "CAST(x AS TIME)",
@@ -3317,6 +3535,7 @@ class TestDuckDB(Validator):
         )
 
     def test_parameter_token(self):
+        self.validate_identity("SELECT $foo,$bar", "SELECT $foo, $bar")
         self.validate_all(
             "SELECT $foo",
             read={"bigquery": "SELECT @foo"},
@@ -3568,13 +3787,61 @@ class TestDuckDB(Validator):
         self.validate_identity("SHOW TABLES FROM my_database.my_schema").assert_is(exp.Show)
         self.validate_identity("SHOW ALL TABLES").assert_is(exp.Show)
 
+    def test_dayofweek(self):
+        self.validate_all(
+            "(DAYOFWEEK(CAST('2009-07-30' AS DATE)) + 1) * 2",
+            read={
+                "mysql": "DAYOFWEEK('2009-07-30') * 2",
+                "spark": "DAYOFWEEK('2009-07-30') * 2",
+                "databricks": "EXTRACT(DOW FROM '2009-07-30') * 2",
+                "bigquery": "EXTRACT(DAYOFWEEK FROM DATE '2009-07-30') * 2",
+            },
+        )
+
+        self.validate_all(
+            "DAYOFWEEK(d) * 2",
+            read={"snowflake": "DAYOFWEEK(d) * 2"},
+            write={
+                "duckdb": "DAYOFWEEK(d) * 2",
+                "mysql": "(DAYOFWEEK(d) - 1) * 2",
+                "spark": "(DAYOFWEEK(d) - 1) * 2",
+                "databricks": "(DAYOFWEEK(d) - 1) * 2",
+                "bigquery": "(EXTRACT(DAYOFWEEK FROM d) - 1) * 2",
+                "postgres": "EXTRACT(DOW FROM d) * 2",
+                "presto": "(DAY_OF_WEEK(d) % 7) * 2",
+                "tsql": "(DATEPART(WEEKDAY, d) - 1) * 2",
+                "snowflake": "DAYOFWEEK(d) * 2",
+            },
+        )
+
+        for sql in (
+            "WEEKDAY(d)",
+            "EXTRACT(DAYOFWEEK FROM d)",
+            "EXTRACT(DOW FROM d)",
+            "EXTRACT('weekday' FROM d)",
+        ):
+            dayofweek = self.validate_identity(sql, "DAYOFWEEK(d)").assert_is(exp.DayOfWeek)
+            self.assertTrue(dayofweek.args["zero_based"])
+
+        self.validate_all(
+            "SELECT\n  2 * (\n    DAYOFWEEK(d) + 1\n  ) /* part */ /* weekday */",
+            read={"bigquery": "SELECT 2 * EXTRACT(DAYOFWEEK /* part */ FROM d) /* weekday */"},
+            pretty=True,
+        )
+        self.validate_all(
+            "SELECT 2 * DAYOFWEEK(d) /* weekday */",
+            write={
+                "bigquery": "SELECT\n  2 * (\n    EXTRACT(DAYOFWEEK FROM d) - 1\n  ) /* weekday */"
+            },
+            pretty=True,
+        )
+
     def test_extract_date_parts(self):
         for part in ("WEEK", "WEEKOFYEAR"):
             # Both are synonyms for ISO week
             self.validate_identity(f"EXTRACT({part} FROM foo)", "EXTRACT(WEEK FROM foo)")
 
         for part in (
-            "WEEKDAY",
             "ISOYEAR",
             "ISODOW",
             "YEARWEEK",
@@ -3619,6 +3886,23 @@ class TestDuckDB(Validator):
         self.validate_identity("MAP {1: 'a', 2: 'b'}")
         self.validate_identity("MAP {'1': 'a', '2': 'b'}")
         self.validate_identity("MAP {[1, 2]: 'a', [3, 4]: 'b'}")
+
+    def test_defer_binding(self):
+        self.validate_identity("CREATE VIEW v (a) WITH (DEFER_BINDING) AS SELECT * FROM t")
+        self.validate_identity("CREATE VIEW v WITH (DEFER_BINDING = TRUE) AS SELECT * FROM t")
+        self.validate_identity("CREATE VIEW v WITH (DEFER_BINDING = FALSE) AS SELECT * FROM t")
+        self.validate_identity(
+            'CREATE VIEW v WITH ("defer_binding") AS SELECT * FROM t',
+            "CREATE VIEW v WITH (DEFER_BINDING) AS SELECT * FROM t",
+        )
+        self.validate_identity(
+            'CREATE VIEW v WITH ("defer_binding" = TRUE) AS SELECT * FROM t',
+            "CREATE VIEW v WITH (DEFER_BINDING = TRUE) AS SELECT * FROM t",
+        )
+        self.validate_identity(
+            'CREATE VIEW v WITH ("defer_binding" = FALSE) AS SELECT * FROM t',
+            "CREATE VIEW v WITH (DEFER_BINDING = FALSE) AS SELECT * FROM t",
+        )
 
     def test_create_sequence(self):
         self.validate_identity(
@@ -3777,13 +4061,30 @@ class TestDuckDB(Validator):
                 "snowflake": "SELECT APPROX_PERCENTILE(a, 0.5) FROM t",
             },
         )
-        expr = annotate_types(
-            parse_one("SELECT APPROX_PERCENTILE(CAST(a AS DOUBLE), 0.5) FROM t", read="snowflake")
-        )
-        self.assertEqual(
-            expr.sql(dialect="duckdb"),
-            "SELECT CAST(APPROX_QUANTILE(CAST(a AS DOUBLE), 0.5) AS DOUBLE) FROM t",
-        )
+        for window in ("", " OVER ()", " OVER (PARTITION BY p)"):
+            with self.subTest(window=window):
+                expr = parse_one(
+                    f"SELECT APPROX_PERCENTILE(a, 0.5){window} FROM t", read="snowflake", schema={}
+                )
+                self.assertEqual(
+                    expr.sql("duckdb"),
+                    f"SELECT CAST(APPROX_QUANTILE(a, 0.5){window} AS DOUBLE) FROM t",
+                )
+
+        for modifier in ("FILTER(WHERE a > 0)", "FILTER(WHERE a > 0) OVER (ORDER BY a)"):
+            with self.subTest(modifier=modifier):
+                sql = f"APPROX_QUANTILE(CAST(a AS DOUBLE), 0.5) {modifier}"
+                expr = self.parse_one(f"SELECT {sql} FROM t", schema={})
+                self.assertEqual(expr.sql("duckdb"), f"SELECT CAST({sql} AS DOUBLE) FROM t")
+
+        for sql in (
+            "SELECT APPROX_QUANTILE(CAST(a AS DECIMAL(10, 2)), 0.5) FROM t",
+            "SELECT APPROX_QUANTILE(CAST(a AS DECIMAL(10, 2)), 0.5) OVER () FROM t",
+            "SELECT APPROX_QUANTILE(a, 0.5) FROM t",
+            "SELECT APPROX_QUANTILE(CAST(a AS DOUBLE), $1) FROM t",
+        ):
+            with self.subTest(sql):
+                self.assertEqual(self.parse_one(sql, schema={}).sql("duckdb"), sql)
 
     def test_current_database(self):
         self.validate_all(

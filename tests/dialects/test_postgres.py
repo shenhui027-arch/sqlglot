@@ -1,6 +1,5 @@
 from sqlglot import ErrorLevel, ParseError, TokenError, UnsupportedError, exp, parse_one, transpile
 from sqlglot.generator import logger as generator_logger
-from sqlglot.helper import logger as helper_logger
 from sqlglot.optimizer import optimize
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.simplify import simplify
@@ -10,6 +9,61 @@ from tests.dialects.test_dialect import Validator
 class TestPostgres(Validator):
     maxDiff = None
     dialect = "postgres"
+
+    def test_every(self):
+        self.validate_all(
+            "SELECT EVERY(TRUE)",
+            write={"postgres": "SELECT BOOL_AND(TRUE)", "doris": "SELECT MIN(TRUE)"},
+        )
+        for dialect, kind in (
+            ("materialize", exp.Anonymous),
+            ("redshift", exp.LogicalAnd),
+            ("risingwave", exp.Anonymous),
+        ):
+            with self.subTest(dialect=dialect):
+                self.assertIsInstance(parse_one("EVERY(TRUE)", read=dialect), kind)
+
+    def test_string_agg_spark_versions(self):
+        for ordering, null_key, sort_direction in (
+            ("ASC NULLS FIRST", "", ""),
+            ("ASC NULLS LAST", "y IS NULL, ", ""),
+            ("DESC NULLS FIRST", "y IS NULL, ", ", FALSE"),
+            ("DESC NULLS LAST", "", ", FALSE"),
+        ):
+            ordered = (
+                "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+                f"STRUCT({null_key}y AS sort_key, x AS value))){sort_direction}).value, ARRAY()), ',')"
+            )
+            self.validate_all(
+                f"STRING_AGG(x, ',' ORDER BY y {ordering})",
+                write={"spark, version=3.5": ordered, "databricks, version=16.3": ordered},
+            )
+
+        native = "LISTAGG(x, ',') WITHIN GROUP (ORDER BY y DESC NULLS FIRST)"
+        self.validate_all(
+            "STRING_AGG(x, ',' ORDER BY y DESC)",
+            write={"spark, version=4.0": native, "databricks, version=16.4": native},
+        )
+        self.validate_all(
+            "STRING_AGG(x, ',')",
+            write={"databricks, version=15.4": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ',')"},
+        )
+        nullable = (
+            "SELECT ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(y IS NULL, y AS sort_key, x AS value)))).value, ARRAY()), COALESCE(sep, '')) "
+            "FROM t GROUP BY sep"
+        )
+        self.validate_all(
+            "SELECT STRING_AGG(x, sep ORDER BY y) FROM t GROUP BY sep",
+            write={"spark, version=3.5": nullable, "databricks, version=16.3": nullable},
+        )
+        for sql in (
+            "STRING_AGG(x, ',' ORDER BY y, z DESC)",
+            "STRING_AGG(DISTINCT x, ',' ORDER BY x)",
+            "STRING_AGG(x, ',') FILTER (WHERE ok)",
+            "STRING_AGG(x, ',') OVER (PARTITION BY g)",
+        ):
+            self.validate_all(sql, write={"spark, version=3.5": UnsupportedError})
 
     def test_convert(self):
         self.validate_identity(
@@ -26,6 +80,35 @@ class TestPostgres(Validator):
         self.assertEqual(
             annotate_types(expression, dialect="postgres").type, exp.DataType.build("VARBINARY")
         )
+
+    def test_hex_md5_digest(self):
+        self.validate_all(
+            "SELECT UPPER(MD5(CONVERT_TO(x, 'utf-8'))) FROM t",
+            read={"trino": "SELECT TO_HEX(MD5(TO_UTF8(x))) FROM t"},
+        )
+        self.validate_all(
+            "SELECT UPPER(MD5(b)) FROM t",
+            read={"trino": "SELECT TO_HEX(MD5(b)) FROM t"},
+        )
+        for trino, postgres in (
+            ("LOWER(TO_HEX(MD5(TO_UTF8('abc'))))", "MD5(CONVERT_TO('abc', 'utf-8'))"),
+            ("TO_HEX(MD5(X'00FF'))", "UPPER(MD5(DECODE('00FF', 'hex')))"),
+            ("TO_HEX(MD5(X' FF'))", "UPPER(MD5(DECODE('FF', 'hex')))"),
+            ("LOWER(TO_HEX(MD5(X'')))", "MD5(DECODE('', 'hex'))"),
+        ):
+            with self.subTest(trino=trino):
+                self.validate_all(postgres, read={"trino": trino})
+                typed = annotate_types(parse_one(trino, read="trino"), dialect="trino")
+                self.assertEqual(typed.sql("postgres"), postgres)
+
+    def test_hex_literals(self):
+        bits = self.validate_identity("x'00F'")
+        self.assertTrue(annotate_types(bits, dialect="postgres").is_type(exp.DType.BIT))
+        binary = parse_one("X'00FF'", read="trino")
+        self.assertTrue(annotate_types(binary, dialect="trino").is_type(exp.DType.BINARY))
+        self.validate_all("DECODE('00FF', 'hex')", read={"trino": "X'00FF'"})
+        self.validate_identity("0xFF", "255")
+        self.validate_identity("0x_FF", "255")
 
     def test_generate_series_steps(self):
         for sql in (
@@ -118,6 +201,36 @@ class TestPostgres(Validator):
                         "duckdb": f"SELECT * FROM GENERATE_SERIES(CAST('2024-01-01 {start}' AS TIMESTAMP), CAST('2024-01-01 {end}' AS TIMESTAMP), INTERVAL '{value} HOURS')",
                     },
                 )
+
+    def test_single_unit_interval(self):
+        for literal, value in (("@ 1 day", "1"), ("+ 1 day", "1"), ("- 1 day", "-1")):
+            with self.subTest(literal=literal):
+                self.validate_all(
+                    f"SELECT DATE '2024-01-10' + INTERVAL '{literal}'",
+                    write={"mysql": f"SELECT CAST('2024-01-10' AS DATE) + INTERVAL '{value}' DAY"},
+                )
+
+    def test_single_unit_iso_interval(self):
+        for literal, unit in (
+            ("P1Y", "YEAR"),
+            ("P1M", "MONTH"),
+            ("P1W", "WEEK"),
+            ("P1D", "DAY"),
+            ("PT1H", "HOUR"),
+            ("PT1M", "MINUTE"),
+            ("PT1S", "SECOND"),
+        ):
+            with self.subTest(literal=literal):
+                self.validate_all(
+                    f"SELECT DATE '2024-01-10' + INTERVAL '{literal}' AS delta",
+                    write={
+                        "mysql": f"SELECT CAST('2024-01-10' AS DATE) + INTERVAL '1' {unit} AS delta"
+                    },
+                )
+
+        self.validate_identity("SELECT INTERVAL 'PT1.S'", "SELECT INTERVAL '1 SECOND'")
+        self.validate_identity("SELECT INTERVAL 'PT-.5S'", "SELECT INTERVAL '-0.5 SECOND'")
+        self.validate_identity("SELECT INTERVAL 'PT1.S' DAY TO HOUR")
 
     def test_interval_positive_fraction(self):
         self.validate_all(
@@ -349,7 +462,16 @@ class TestPostgres(Validator):
         with self.assertRaises(ParseError):
             self.parse_one("SELECT @")
 
+    def test_numeric_separators(self):
+        self.validate_identity("SELECT SUM(2) > 1_000_000", "SELECT SUM(2) > 1000000")
+        self.validate_identity("SELECT 1_000 AS x", "SELECT 1000 AS x")
+
     def test_postgres(self):
+        self.validate_identity("-(+2147483648)")
+        self.validate_identity("SELECT PG_TYPEOF(+'1')")
+        self.validate_identity("SELECT + ~1")
+        self.validate_identity("SELECT ~ +1")
+
         expr = self.parse_one("SELECT * FROM r CROSS JOIN LATERAL UNNEST(ARRAY[1]) AS s(location)")
         unnest = expr.args["joins"][0].this.this
         unnest.assert_is(exp.Unnest)
@@ -404,6 +526,9 @@ class TestPostgres(Validator):
         self.validate_identity("SELECT DATE_TRUNC('DAY', x, 'America/New_York')")
         self.validate_identity("STRING_TO_ARRAY('xx~^~yy~^~zz', '~^~', 'yy')")
         self.validate_identity("SELECT x FROM t WHERE CAST($1 AS TEXT) = 'ok'")
+        self.validate_identity("SELECT 1 IN ($1,$2)", "SELECT 1 IN ($1, $2)")
+        self.validate_identity("SELECT $1, ''")
+        self.validate_identity("SELECT $1||$_Tag2$ok$_Tag2$", "SELECT $1 || 'ok'")
         self.validate_identity("SELECT * FROM t TABLESAMPLE SYSTEM (50) REPEATABLE (55)")
         self.validate_identity("x @@ y")
         self.validate_identity("doc @? '$.a[*] ? (@ > 2)'")
@@ -672,6 +797,10 @@ class TestPostgres(Validator):
         self.validate_identity(
             "x ~~ 'y'",
             "x LIKE 'y'",
+        )
+        self.validate_all(
+            "SELECT 'abc' LIKE 'a%'",
+            read={dialect: "SELECT LIKE('abc', 'a%')" for dialect in ("postgres", "redshift")},
         )
         self.validate_identity(
             "x ~~* 'y'",
@@ -2177,28 +2306,52 @@ FROM json_data, field_ids""",
             },
         )
 
-    def test_array_offset(self):
-        with self.assertLogs(helper_logger) as cm:
-            self.validate_all(
-                "SELECT col[1]",
-                write={
-                    "bigquery": "SELECT col[0]",
-                    "duckdb": "SELECT col[1]",
-                    "hive": "SELECT col[0]",
-                    "postgres": "SELECT col[1]",
-                    "presto": "SELECT col[1]",
-                },
-            )
+    def test_array_query_constructor(self):
+        for sql in (
+            "SELECT ARRAY(SELECT 1)",
+            "SELECT ARRAY(SELECT 1 UNION ALL SELECT 2)",
+            "SELECT ARRAY((SELECT 1))",
+            "SELECT ARRAY(VALUES (1), (2))",
+        ):
+            self.validate_all(sql, write={"doris": UnsupportedError})
 
-            self.assertEqual(
-                cm.output,
-                [
-                    "INFO:sqlglot:Applying array index offset (-1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                ],
-            )
+    def test_struct(self):
+        self.validate_identity("WITH t AS (SELECT 7 AS struct) SELECT STRUCT(t) FROM t")
+
+        self.validate_all(
+            "SELECT ROW(1, 2)",
+            read={
+                "bigquery": "SELECT STRUCT(1 AS x, 2 AS y)",
+                "clickhouse": "SELECT tuple(1 AS x, 2 AS y)",
+                "trino": "SELECT ROW(1, 2)",
+            },
+        )
+
+        for read, sql in (
+            ("bigquery", "SELECT STRUCT(1 AS x, 2 AS y)"),
+            ("clickhouse", "SELECT tuple(1 AS x, 2 AS y)"),
+        ):
+            with self.subTest(read=read), self.assertRaises(UnsupportedError):
+                parse_one(sql, read=read).sql(self.dialect, unsupported_level=ErrorLevel.RAISE)
+
+        self.assertEqual(
+            parse_one("SELECT ROW(1, 2)", read="trino").sql(
+                self.dialect, unsupported_level=ErrorLevel.RAISE
+            ),
+            "SELECT ROW(1, 2)",
+        )
+
+    def test_array_offset(self):
+        self.validate_all(
+            "SELECT col[1]",
+            write={
+                "bigquery": "SELECT col[1]",
+                "duckdb": "SELECT col[1]",
+                "hive": "SELECT col[1]",
+                "postgres": "SELECT col[1]",
+                "presto": "SELECT col[1]",
+            },
+        )
 
     def test_bool_or(self):
         self.validate_identity(
@@ -2613,6 +2766,11 @@ CROSS JOIN JSON_ARRAY_ELEMENTS(CAST(JSON_EXTRACT_PATH(tbox, 'boxes') AS JSON)) A
         )
 
     def test_extract_date_parts(self):
+        self.validate_all(
+            "SELECT EXTRACT(ISODOW FROM CURRENT_DATE)",
+            read={"trino": "SELECT DAY_OF_WEEK(CURRENT_DATE)"},
+        )
+
         spark_sql = "SELECT EXTRACT(DOW_ISO FROM CAST('2024-06-16' AS DATE))"
         for part in ("ISODOW", "'isodow'"):
             self.validate_all(
@@ -2844,6 +3002,14 @@ CROSS JOIN JSON_ARRAY_ELEMENTS(CAST(JSON_EXTRACT_PATH(tbox, 'boxes') AS JSON)) A
     def test_postgis_distance_3d(self):
         self.validate_identity("SELECT a <<->> b")
 
+    def test_extension_distance_operator(self):
+        self.validate_identity("SELECT id FROM items ORDER BY embedding <=> '[3,1,2]' LIMIT 5")
+        comparison = self.validate_identity("a + b <=> c < 0.5").assert_is(exp.LT)
+        operator = comparison.this.assert_is(exp.Operator)
+        self.assertEqual(operator.args["operator"], "<=>")
+        operator.this.assert_is(exp.Add)
+        self.validate_identity("a OPERATOR(public.<=>) b")
+
     def test_preserve_is_not_null(self):
         self.validate_identity("SELECT r IS NOT NULL FROM t")
         self.validate_identity("SELECT NOT r IS NULL FROM t")
@@ -2980,11 +3146,11 @@ CROSS JOIN JSON_ARRAY_ELEMENTS(CAST(JSON_EXTRACT_PATH(tbox, 'boxes') AS JSON)) A
                 )
 
         expression = annotate_types(
-            self.parse_one("SELECT t.i + DATE '2024-01-01' + INTERVAL '1 day' FROM t AS t"),
+            self.parse_one("SELECT t.i + DATE '2024-01-30' + INTERVAL '1 day' FROM t AS t"),
             schema={"t": {"i": "INTERVAL"}},
             dialect="postgres",
         )
         self.assertEqual(
             simplify(expression, dialect="postgres").sql("postgres"),
-            "SELECT t.i + CAST('2024-01-02' AS TIMESTAMP) FROM t AS t",
+            "SELECT t.i + CAST('2024-01-30' AS DATE) + INTERVAL '1 DAY' FROM t AS t",
         )

@@ -1914,6 +1914,18 @@ PERCENTILE_CONT(CAST(1 AS FLOAT64), CAST(1 AS FLOAT64)) OVER (ORDER BY 1);
 FLOAT64;
 
 # dialect: bigquery
+PERCENTILE_CONT(CAST(1 AS NUMERIC)) OVER (ORDER BY 1);
+UNKNOWN;
+
+# dialect: bigquery
+PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY tbl.double_col);
+UNKNOWN;
+
+# dialect: bigquery
+PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY tbl.double_col);
+UNKNOWN;
+
+# dialect: bigquery
 CUME_DIST() OVER (ORDER BY 1);
 DOUBLE;
 
@@ -4168,6 +4180,26 @@ VARCHAR;
 # dialect: snowflake
 NORMAL(0, 1, RANDOM());
 DOUBLE;
+
+# dialect: snowflake
+NVL2(1, 2, 3);
+INT;
+
+# dialect: snowflake
+NVL2(col1, 'a', 'b');
+VARCHAR;
+
+# dialect: snowflake
+NVL2(NULL, 2, 3::DOUBLE);
+UNKNOWN;
+
+# dialect: snowflake
+NVL2(col1, 2::NUMBER(8, 2), 3::NUMBER(8, 2));
+NUMBER(8, 2);
+
+# dialect: snowflake
+NVL2(col1, 2::NUMBER(8, 2), 3::NUMBER(8, 3));
+UNKNOWN;
 
 # dialect: snowflake
 NVL2(col1, col2, col3);
@@ -7401,6 +7433,102 @@ VARCHAR;
 Mode(tbl.date_col);
 DATE;
 
+# dialect: duckdb
+APPROX_QUANTILE(tbl.int_col, 0.5);
+INT;
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.int_col, [0.5, 0.9]);
+INT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.double_col AS DECIMAL(10, 2)), 0.5);
+DECIMAL(10, 2);
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.date_col, 0.5);
+DATE;
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.timestamp_col, [0.5, 0.9]);
+TIMESTAMP[];
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.float_col, 0.5);
+DOUBLE;
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.float_col, [0.5, 0.9]);
+FLOAT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS TINYINT), 0.5);
+BIGINT;
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS TINYINT), [0.5, 0.9]);
+TINYINT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS UBIGINT), 0.5);
+HUGEINT;
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS UTINYINT), [0.5, 0.9]);
+BIGINT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS USMALLINT), [0.5, 0.9]);
+BIGINT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS UINTEGER), [0.5, 0.9]);
+BIGINT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS UHUGEINT), [0.5, 0.9]);
+DOUBLE[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.int_col AS BIGNUM), [0.5, 0.9]);
+DOUBLE[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.timestamp_col AS TIMESTAMP_S), 0.5);
+TIMESTAMP_NS;
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.timestamp_col AS TIMESTAMP_MS), [0.5, 0.9]);
+TIMESTAMP[];
+
+# dialect: duckdb
+APPROX_QUANTILE(CAST(tbl.timestamp_col AS TIMESTAMP_NS), [0.5, 0.9]);
+TIMESTAMP[];
+
+# dialect: duckdb
+APPROX_QUANTILE(TIME_NS '01:02:03.123456789', 0.5);
+TIME_NS;
+
+# dialect: duckdb
+APPROX_QUANTILE(NULL, 0.5);
+BIGINT;
+
+# dialect: duckdb
+APPROX_QUANTILE(NULL, [0.5, 0.9]);
+BIGINT[];
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.unknown_col, 0.5);
+UNKNOWN;
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.unknown_col, [0.5, 0.9]);
+UNKNOWN;
+
+# dialect: duckdb
+APPROX_QUANTILE(tbl.int_col, tbl.unknown_col);
+UNKNOWN;
+
 --------------------------------------
 -- Postgres
 --------------------------------------
@@ -7665,6 +7793,50 @@ DOUBLE;
 ARRAY_FIRST(ARRAY['a', 'b'], x -> x = 'b');
 VARCHAR;
 
+# dialect: presto, trino
+CURRENT_TIMESTAMP;
+TIMESTAMPTZ;
+
+# dialect: presto, trino
+DATE_TRUNC('DAY', CURRENT_TIMESTAMP);
+TIMESTAMPTZ;
+
+# dialect: presto, trino
+DATE_TRUNC('DAY', tbl.timestamp_col);
+TIMESTAMP;
+
+# dialect: presto, trino
+DATE_TRUNC('MONTH', tbl.date_col);
+DATE;
+
+# dialect: presto, trino
+DATE_TRUNC(tbl.str_col, DATE '2024-01-02');
+DATE;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(tbl.int_col, 0.5);
+BIGINT;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(tbl.float_col, 0.5);
+REAL;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(CAST(tbl.double_col AS DECIMAL(10, 2)), 0.5);
+REAL;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(tbl.double_col, ARRAY[0.5, 0.9]);
+ARRAY<DOUBLE>;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(NULL, 0.5);
+BIGINT;
+
+# dialect: presto, trino
+APPROX_PERCENTILE(NULL, ARRAY[0.5]);
+ARRAY<BIGINT>;
+
 --------------------------------------
 -- Clickhouse
 --------------------------------------
@@ -7688,6 +7860,22 @@ FLOAT64;
 # dialect: clickhouse
 CORR(tbl.float_col, tbl.int_col);
 FLOAT64;
+
+# dialect: clickhouse
+quantile(0.9)(CAST(tbl.int_col AS Nullable(Int32)));
+Nullable(Float64);
+
+# dialect: clickhouse
+quantileExact(0.9)(tbl.int_col);
+Int32;
+
+# dialect: clickhouse
+quantile(tbl.date_col);
+Date;
+
+# dialect: clickhouse
+quantileExact(CAST(tbl.int_col AS LowCardinality(UInt32)));
+UInt32;
 
 --------------------------------------
 -- IGNORE NULLS / RESPECT NULLS

@@ -139,6 +139,10 @@ class ArrayIntersect(Expression, Func):
     _sql_names = ["ARRAY_INTERSECT", "ARRAY_INTERSECTION"]
 
 
+class ArrayUnion(Expression, Binary, Func):
+    pass
+
+
 class ArrayOverlaps(Expression, Binary, Predicate, Func):
     arg_types = {"this": True, "expression": True, "null_safe": False}
 
@@ -159,7 +163,7 @@ class ArrayFirst(Expression, Func):
 
 
 class ArrayLast(Expression, Func):
-    pass
+    arg_types = {"this": True, "expression": False}
 
 
 class ArrayMax(Expression, Func):
@@ -173,6 +177,10 @@ class ArrayMin(Expression, Func):
 class ArraySize(Expression, Func):
     arg_types = {"this": True, "expression": False}
     _sql_names = ["ARRAY_SIZE", "ARRAY_LENGTH"]
+
+
+class Cardinality(Expression, Func):
+    pass
 
 
 class ArraySum(Expression, Func):
@@ -224,6 +232,10 @@ class Reduce(Expression, Func):
 
 class Transform(Expression, Func):
     arg_types = {"this": True, "expression": True}
+
+
+class ZipWith(Expression, Func):
+    arg_types = {"this": True, "expression": True, "function": True}
 
 
 # Table-valued / UDTF
@@ -344,6 +356,10 @@ class MapKeys(Expression, Func):
     pass
 
 
+class MapValues(Expression, Func):
+    pass
+
+
 class MapPick(Expression, Func):
     arg_types = {"this": True, "expressions": True}
     is_var_len_args = True
@@ -410,3 +426,8 @@ class StY(Expression, Func):
 class StGeogPoint(Expression, Func):
     arg_types = {"this": True, "expression": True}
     _sql_names = ["ST_GEOGPOINT"]
+
+
+class StGeogFromGeoJson(Expression, Func):
+    arg_types = {"this": True, "make_valid": False}
+    _sql_names = ["ST_GEOGFROMGEOJSON"]

@@ -96,6 +96,7 @@ class Scope:
     _semi_anti_join_tables: set[str]
     _column_index: set[int]
     _selected_sources: dict[str, tuple[exp.Selectable, exp.Table | Scope]] | None
+    _join_nullability: dict[str, bool] | None
     _columns: list[exp.Column] | None
     _external_columns: list[exp.Column] | None
     _local_columns: list[exp.Column] | None
@@ -155,6 +156,7 @@ class Scope:
         self._semi_anti_join_tables = set()
         self._column_index = set()
         self._selected_sources = None
+        self._join_nullability = None
         self._columns = None
         self._external_columns = None
         self._local_columns = None
@@ -213,7 +215,11 @@ class Scope:
 
             if isinstance(node, exp.Dot) and node.is_star:
                 self._stars.append(node)
-            elif type(node) is exp.Column:
+            elif type(node) is exp.Column or (
+                type(node) is exp.Pseudocolumn
+                and node.table
+                and node.meta_get("table_pseudocolumn")
+            ):
                 self._column_index.add(id(node))
 
                 if isinstance(node.this, exp.Star):
@@ -479,6 +485,18 @@ class Scope:
         self._ensure_collected()
         for table, cte_name in self._table_arguments:
             yield table, self.cte_sources.get(cte_name, table) if cte_name is not None else table
+
+    def is_null_extended(self, source_name: str) -> bool:
+        """Whether a join can supply NULLs for this source, including correlated references."""
+        scope: Scope | None = self
+        while scope:
+            if scope._join_nullability is None:
+                scope._join_nullability = _get_join_nullability(scope.expression)
+            nullable = scope._join_nullability.get(source_name)
+            if nullable is not None:
+                return nullable
+            scope = scope.parent
+        return False
 
     @property
     def references(self) -> list[tuple[str, exp.Selectable]]:
@@ -936,6 +954,41 @@ def _is_derived_table(expression: exp.Expr) -> bool:
     )
 
 
+def _get_join_nullability(expression: exp.Expr) -> dict[str, bool]:
+    sources: dict[str, bool] = {}
+    stack = [(expression, False)]
+    while stack:
+        node, nullable = stack.pop()
+        stack.extend((lateral, nullable) for lateral in node.args.get("laterals") or [])
+
+        # A RIGHT or FULL join can supply NULLs for every relation to its left.
+        for join in reversed(node.args.get("joins") or []):
+            side = "" if join.is_semi_or_anti_join else join.side
+            if join.method == "POSITIONAL":
+                side = "FULL"
+            stack.append((join.this, nullable or side in ("LEFT", "FULL")))
+            nullable = nullable or side in ("RIGHT", "FULL")
+
+        if isinstance(node, exp.Select):
+            if from_ := node.args.get("from_"):
+                stack.append((from_.this, nullable))
+        elif isinstance(node, exp.Final) or (
+            isinstance(node, exp.Subquery) and not _is_derived_table(node)
+        ):
+            stack.append((node.this, nullable))
+        elif node is not expression or isinstance(node, (exp.Table, exp.Subquery)):
+            if isinstance(node, exp.Lateral):
+                nullable = nullable or bool(
+                    node.args.get("outer") or node.args.get("cross_apply") is False
+                )
+            name = node.alias_or_name if isinstance(node, exp.Table) else _get_source_alias(node)
+            sources[name] = nullable
+            for pivot in node.args.get("pivots") or []:
+                sources[pivot.alias_or_name] = nullable
+
+    return sources
+
+
 def _is_from_or_join(expression: exp.Expr) -> bool:
     """
     Determine if `expression` is the FROM or JOIN clause of a SELECT statement.
@@ -981,7 +1034,15 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     for expression in expressions:
         if isinstance(expression, exp.Final):
             expression = expression.this
-        if isinstance(expression, exp.Table):
+
+        if isinstance(expression, exp.Table) and expression is not scope.expression:
+            expressions.extend(join.this for join in expression.args.get("joins") or [])
+
+        # The wrapper owns aliases, joins and pivots; the function defines the input columns.
+        node: exp.Expr = expression
+        if isinstance(expression, exp.Table) and isinstance(expression.this, exp.VectorSearch):
+            expression = expression.this
+        elif isinstance(expression, exp.Table):
             table_name = expression.name
             source_name = expression.alias_or_name
 
@@ -997,17 +1058,10 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             else:
                 sources[source_name] = expression
 
-            # Make sure to not include the joins twice
-            if expression is not scope.expression:
-                expressions.extend(join.this for join in expression.args.get("joins") or [])
-
             continue
 
         if not isinstance(expression, exp.DerivedTable):
             continue
-
-        # TODO (mypyc): rebind to exp.Expr to avoid DerivedTable/UDTF trait vtable dispatch
-        node: exp.Expr = expression
 
         if isinstance(expression, exp.UDTF):
             lateral_sources = sources
@@ -1031,7 +1085,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
         for child_scope in _traverse_scope(
             scope.branch(
-                node,
+                expression,
                 lateral_sources=lateral_sources,
                 outer_columns=node.alias_column_names,
                 scope_type=scope_type,
@@ -1129,7 +1183,9 @@ def walk_in_scope(
             and (
                 isinstance(node, exp.CTE)
                 or (isinstance(node.parent, (exp.From, exp.Join)) and _is_derived_table(node))
-                or isinstance(node.parent, exp.UDTF)
+                # _traverse_udtfs handles direct subqueries of LATERAL and FROM/JOIN UNNEST.
+                or isinstance(node.parent, exp.Lateral)
+                or (isinstance(node.parent, exp.Unnest) and _is_from_or_join(node.parent))
                 or isinstance(node, exp.UNWRAPPED_QUERIES)
             )
         ):
@@ -1143,7 +1199,11 @@ def walk_in_scope(
             not include_udtfs
             and node is not expression
             and isinstance(node, exp.UDTF)
-            and (type(node) is exp.Lateral or isinstance(node.parent, (exp.From, exp.Join)))
+            and (
+                type(node) is exp.Lateral
+                or isinstance(node.parent, (exp.From, exp.Join))
+                or (isinstance(node, exp.VectorSearch) and isinstance(node.parent, exp.Table))
+            )
         ):
             continue
 

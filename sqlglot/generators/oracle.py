@@ -63,6 +63,7 @@ class OracleGenerator(generator.Generator):
         exp.DType.NCHAR: "NCHAR",
         exp.DType.TEXT: "CLOB",
         exp.DType.TIMETZ: "TIME",
+        exp.DType.TIMESTAMPLTZ: "TIMESTAMP",
         exp.DType.TIMESTAMPNTZ: "TIMESTAMP",
         exp.DType.TIMESTAMPTZ: "TIMESTAMP",
         exp.DType.BINARY: "BLOB",
@@ -73,6 +74,8 @@ class OracleGenerator(generator.Generator):
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
         exp.ApproxDistinct: approx_count_distinct_sql,
+        exp.CurrentUser: generator.unsupported_args("this")(lambda *_: "USER"),
+        exp.CurrentUserId: lambda *_: "UID",
         exp.Pivot: transforms.preprocess([transforms.unqualify_pivot_fields]),
         exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, on_overflow=True),
         exp.DateStrToDate: lambda self, e: self.func(
@@ -129,6 +132,12 @@ class OracleGenerator(generator.Generator):
         exp.StorageProperty: exp.Properties.Location.POST_SCHEMA,
     }
 
+    def datatype_sql(self, expression: exp.DataType) -> str:
+        sql = super().datatype_sql(expression)
+        if expression.this == exp.DType.TIMESTAMPLTZ:
+            return f"{sql} WITH LOCAL TIME ZONE"
+        return sql
+
     def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
         if expression.args.get("single_value_returns_zero"):
             return self.func("VARIANCE", expression.this)
@@ -170,6 +179,13 @@ class OracleGenerator(generator.Generator):
         value = f" CONSTRAINT {value}" if value else ""
 
         return f"{option}{value}"
+
+    def _extremum_coalesce_sql(self, args: list[str]) -> str:
+        # COALESCE rejects mixed types; NVL converts like LEAST/GREATEST, keyed on its first argument.
+        result = args[-1]
+        for arg in reversed(args[:-1]):
+            result = self.func("NVL", arg, result)
+        return result
 
     def coalesce_sql(self, expression: exp.Coalesce) -> str:
         func_name = "NVL" if expression.args.get("is_nvl") else "COALESCE"

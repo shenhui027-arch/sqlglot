@@ -22,6 +22,7 @@ EXPRESSION_METADATA = {
     **{
         exp_type: {"returns": exp.DType.INT}
         for exp_type in {
+            exp.Hash,
             exp.RegexpCount,
             exp.RegexpInstr,
         }
@@ -33,6 +34,7 @@ EXPRESSION_METADATA = {
             exp.Secret,
         }
     },
+    exp.Cardinality: {"returns": exp.DType.INT},
     exp.RegrCount: {"returns": exp.DType.BIGINT},
     exp.Search: {"returns": exp.DType.BOOLEAN},
     exp.TimestampTrunc: {"returns": exp.DType.TIMESTAMP},

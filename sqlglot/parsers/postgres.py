@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import typing as t
+from decimal import Decimal
+from functools import partial
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
@@ -9,17 +11,19 @@ from sqlglot.dialects.dialect import (
     binary_from_function,
     build_formatted_time,
     build_json_extract_path,
+    build_like,
     build_timestamp_trunc,
 )
 from sqlglot.helper import is_int, seq_get
 from sqlglot.parser import IsPredicatePrecedence, binary_range_parser
-from sqlglot.tokens import TokenType
+from sqlglot.tokens import Token, TokenType
 
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import Dialect
 
 
 SIMPLE_INTERVAL_RE = re.compile(r"\s*(?:[+-]?\s*[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+\s*")
+ISO_INTERVAL_RE = re.compile(r"P(T?)(-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([A-Z])")
 
 
 MAKE_INTERVAL_KWARGS = {
@@ -109,10 +113,12 @@ def _build_levenshtein_less_equal(args: list) -> exp.Levenshtein:
 
 class PostgresParser(parser.Parser):
     SUPPORTS_TABLE_QUERY = True
+    SUPPORTS_CROSS_NATURAL_JOIN_CONDITIONS = False
 
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
 
     ALTER_DROP_REQUIRES_COLUMN = False
+    ALTER_RENAME_REQUIRES_COLUMN = False
     ALTER_TABLE_MIXED_ACTIONS = True
     ALTER_COLUMN_TYPE_REQUIRES_KEYWORD = True
     SUPPORTS_OMITTED_INTERVAL_SPAN_UNIT = True
@@ -136,7 +142,8 @@ class PostgresParser(parser.Parser):
     }
 
     FUNCTIONS = {
-        **parser.Parser.FUNCTIONS,
+        **{k: v for k, v in parser.Parser.FUNCTIONS.items() if k != "STRUCT"},
+        "ARRAY_AGG": lambda args: exp.ArrayAgg(this=seq_get(args, 0), null_on_empty=True),
         "ARRAY_PREPEND": lambda args: exp.ArrayPrepend(
             this=seq_get(args, 1), expression=seq_get(args, 0)
         ),
@@ -148,6 +155,7 @@ class PostgresParser(parser.Parser):
         "VERSION": exp.CurrentVersion.from_arg_list,
         "DATE_TRUNC": build_timestamp_trunc,
         "DIV": lambda args: exp.cast(binary_from_function(exp.IntDiv)(args), exp.DType.DECIMAL),
+        "EVERY": exp.LogicalAnd.from_arg_list,
         "GENERATE_SERIES": _build_generate_series,
         "GET_BIT": lambda args: exp.Getbit(
             this=seq_get(args, 0), expression=seq_get(args, 1), zero_is_msb=True
@@ -155,6 +163,7 @@ class PostgresParser(parser.Parser):
         "JSON_EXTRACT_PATH": build_json_extract_path(exp.JSONExtract),
         "JSON_EXTRACT_PATH_TEXT": build_json_extract_path(exp.JSONExtractScalar),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), encoding=seq_get(args, 1)),
+        "LIKE": build_like(exp.Like),
         "MAKE_DATE": exp.DateFromParts.from_arg_list,
         "MAKE_INTERVAL": _build_make_interval,
         "MAKE_TIME": exp.TimeFromParts.from_arg_list,
@@ -207,11 +216,16 @@ class PostgresParser(parser.Parser):
         ),
         "JSONB_EXISTS": lambda self: self._parse_jsonb_exists(),
         "JSON_VALUE": lambda self: self._parse_json_value(json_path=False),
+        "STRING_AGG": lambda self: self._parse_string_agg().set_kwargs(
+            {"null_separator_is_empty": True}
+        ),
     }
 
     BITWISE = {
         **parser.Parser.BITWISE,
         TokenType.HASH: exp.BitwiseXor,
+        # Extensions define <=> for different operand types (e.g. pgvector and RUM).
+        TokenType.LT_EQ_GT: partial(exp.Operator, operator="<=>"),
     }
 
     EXPONENT = {
@@ -233,6 +247,7 @@ class PostgresParser(parser.Parser):
 
     UNARY_PARSERS = {
         **parser.Parser.UNARY_PARSERS,
+        TokenType.PLUS: lambda self: self.expression(exp.Pos(this=self._parse_unary())),
         TokenType.AT_SIGN: lambda self: self.expression(exp.Abs(this=self._parse_term())),
         # The `~` token is remapped from TILDE to RLIKE in Postgres due to the binary REGEXP LIKE operator
         TokenType.RLIKE: lambda self: self.expression(exp.BitwiseNot(this=self._parse_unary())),
@@ -270,6 +285,11 @@ class PostgresParser(parser.Parser):
     }
 
     ARG_MODE_TOKENS: t.ClassVar = {TokenType.IN, TokenType.OUT, TokenType.INOUT, TokenType.VARIADIC}
+
+    def _parse_hex_string(self, token: Token) -> exp.Expr:
+        if self.sql.startswith(("0x", "0X"), token.start):
+            return self.expression(exp.Literal.number(int(self._find_sql(token, token), 16)), token)
+        return self.expression(exp.HexString(this=token.text, is_bit=True), token)
 
     def _parse_parameter_mode(self) -> TokenType | None:
         """
@@ -363,14 +383,47 @@ class PostgresParser(parser.Parser):
         self._match_text_seq("S")
         return self.expression(exp.Placeholder(this=this))
 
+    def _parse_interval_span(
+        self, this: exp.Expr, parse_function_unit: bool = True
+    ) -> exp.Interval:
+        if (
+            this.is_string
+            and this.name.startswith("P")
+            and not self._match_texts(
+                {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}, advance=False
+            )
+        ):
+            match = ISO_INTERVAL_RE.fullmatch(this.name)
+            if match:
+                time, value, unit = match.groups()
+                if unit in ("HMS" if time else "YMWD"):
+                    value = f"{Decimal(value):f}"
+                    return self.expression(
+                        exp.Interval(
+                            this=exp.Literal.string(value),
+                            unit=exp.var("MONTH" if unit == "M" and not time else unit),
+                            fraction_in_string="." in value or None,
+                        )
+                    )
+
+        return super()._parse_interval_span(this, parse_function_unit)
+
     def _parse_date_part(self, part: exp.Expr | None) -> exp.Extract:
         self._match(TokenType.COMMA)
         if part and part.is_string and exp.SAFE_IDENTIFIER_RE.fullmatch(part.name):
             part = exp.var(part.name.upper())
 
-        return self.expression(
-            exp.Extract(this=part, expression=self._parse_assignment(), date_part=True)
-        )
+        extract = self._build_extract(part, self._parse_assignment())
+        extract.set("date_part", True)
+        return extract
+
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        extract = super()._build_extract(part, value)
+        if isinstance(part, (exp.Var, exp.Literal)) and part.name.upper() in ("DOW", "DOY"):
+            extract.set("uses_session_timezone", True)
+            if part.name.upper() == "DOW":
+                extract.set("zero_based_dow", True)
+        return extract
 
     def _parse_convert(self, strict: bool, safe: bool | None = None) -> exp.Expr | None:
         args = self._parse_csv(self._parse_assignment)

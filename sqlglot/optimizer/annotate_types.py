@@ -16,6 +16,7 @@ from sqlglot.helper import (
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.schema import MappingSchema, Schema, ensure_schema
+from sqlglot.typing import element_type
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import B, E
@@ -32,6 +33,8 @@ if t.TYPE_CHECKING:
     from sqlglot.typing import ExprMetadataType
 
 logger = logging.getLogger("sqlglot")
+
+DATE_INTERVAL_PAIRS = {(exp.DType.DATE, exp.DType.INTERVAL), (exp.DType.INTERVAL, exp.DType.DATE)}
 
 # EXTRACT/DATE_PART specifiers that return BIGINT instead of INT
 BIGINT_EXTRACT_DATE_PARTS = {
@@ -84,6 +87,22 @@ def annotate_types(
     ).annotate(expression)
 
 
+def _projected_type(
+    dtype: exp.DataType | exp.DType, projection: exp.Expr | None = None
+) -> exp.DataType | exp.DType:
+    if isinstance(dtype, exp.DataType) and dtype.args.get("nullable") is False:
+        value = projection.unalias() if projection is not None else None
+        if isinstance(value, exp.Literal) or (
+            isinstance(value, exp.Column) and value.meta_get("nonnull")
+        ):
+            return dtype
+
+        # A computed expression can produce NULL even when its inferred type is NOT NULL.
+        dtype = dtype.copy()
+        dtype.set("nullable", None)
+    return dtype
+
+
 def _coerce_date_literal(l: exp.Expr, unit: exp.Expr | None) -> exp.DType:
     date_text = l.name
     is_iso_date_ = is_iso_date(date_text)
@@ -102,6 +121,30 @@ def _coerce_date(l: exp.Expr, unit: exp.Expr | None) -> exp.DataType | exp.DType
     if l.is_type(exp.DType.DATE) and not is_date_unit(unit):
         return exp.DType.DATETIME
     return l.type or exp.DType.UNKNOWN
+
+
+def _date_interval_type(interval: exp.Expr, dialect: Dialect) -> exp.DType:
+    if not dialect.DATE_INTERVAL_DATE_UNITS or dialect.DATE_INTERVAL_TYPE == exp.DType.DATE:
+        return dialect.DATE_INTERVAL_TYPE
+
+    unit = interval.unnest().args.get("unit")
+    if isinstance(unit, exp.IntervalSpan):
+        unit = unit.expression
+
+    if unit is None:
+        return exp.DType.UNKNOWN
+    if unit.name.lower().removesuffix("s") in dialect.DATE_INTERVAL_DATE_UNITS:
+        return exp.DType.DATE
+    return dialect.DATE_INTERVAL_TYPE
+
+
+def _is_div_literal_operand(expression: exp.Expr) -> bool:
+    # BigQuery only treats a single Neg directly over a Literal as literal-like;
+    # don't recurse further, e.g. `-(0.5)` and `- -0.5` are not
+    unnested = expression.unnest()
+    if isinstance(unnested, exp.Neg):
+        return isinstance(unnested.this, exp.Literal)
+    return isinstance(unnested, exp.Literal)
 
 
 def swap_args(func: BinaryCoercionFunc) -> BinaryCoercionFunc:
@@ -157,6 +200,31 @@ def _build_coerces_to() -> dict[exp.DType, set[exp.DType]]:
 _COERCES_TO = _build_coerces_to()
 
 
+# Functions whose lambda parameters take their types from the function's other arguments
+LAMBDA_FUNCS = (
+    exp.ArrayAll,
+    exp.ArrayAny,
+    exp.ArrayFilter,
+    exp.ArraySort,
+    exp.Exists,
+    exp.Reduce,
+    exp.Transform,
+    exp.ZipWith,
+)
+
+
+def _parameter_uses(expression: exp.Lambda, name: str) -> t.Iterator[exp.Identifier]:
+    # Uses are identifiers, also inside nested lambdas that don't shadow the parameter
+    for node in expression.this.walk(
+        prune=lambda n: (
+            isinstance(n, (exp.Column, exp.Query, exp.DataType))
+            or (isinstance(n, exp.Lambda) and any(p.name == name for p in n.expressions))
+        )
+    ):
+        if isinstance(node, exp.Identifier) and node.name == name:
+            yield node
+
+
 class TypeAnnotator:
     NESTED_TYPES: t.ClassVar = {
         exp.DType.ARRAY,
@@ -182,13 +250,6 @@ class TypeAnnotator:
                 )
                 for text in exp.DataType.TEXT_TYPES
                 for numeric in exp.DataType.NUMERIC_TYPES
-            }
-        ),
-        **swap_all(
-            {
-                (exp.DType.DATE, exp.DType.INTERVAL): lambda l, r: _coerce_date(
-                    l, r.args.get("unit")
-                ),
             }
         ),
     }
@@ -361,6 +422,8 @@ class TypeAnnotator:
                     values = [expression.this]
             elif isinstance(expression, exp.Unnest):
                 values = [expression]
+            elif isinstance(expression, exp.VectorSearch):
+                return {"distance": exp.DType.DOUBLE}
             elif not isinstance(expression, exp.TableFromRows):
                 values = expression.expressions[0].expressions
 
@@ -408,7 +471,11 @@ class TypeAnnotator:
             return dict(self._get_setop_column_types(expression))
 
         if isinstance(expression, exp.Selectable):
-            return {s.alias_or_name: s.type for s in expression.selects if s.type}
+            return {
+                s.alias_or_name: _projected_type(dtype, s)
+                for s in expression.selects
+                if (dtype := s.type)
+            }
 
         return {}
 
@@ -422,7 +489,10 @@ class TypeAnnotator:
             column_types = (
                 self._get_setop_column_types(scope.expression)
                 if isinstance(scope.expression, exp.SetOperation)
-                else ((select.output_name, select.type) for select in scope.expression.selects)
+                else (
+                    (s.output_name, _projected_type(dtype, s) if (dtype := s.type) else None)
+                    for s in scope.expression.selects
+                )
             )
             struct_type = exp.DataType(
                 this=exp.DType.STRUCT,
@@ -462,9 +532,19 @@ class TypeAnnotator:
 
             if not children_annotated:
                 stack.append((expr, True))
-                for child_expr in expr.iter_expressions():
+                children: t.Iterable[exp.Expr] = expr.iter_expressions()
+                if isinstance(expr, LAMBDA_FUNCS):
+                    # Push the lambda first so the arguments its parameters depend on pop first
+                    children = sorted(children, key=lambda arg: not isinstance(arg, exp.Lambda))
+                elif isinstance(expr, exp.Lambda):
+                    self._bind_lambda_parameters(expr)
+                for child_expr in children:
                     stack.append((child_expr, False))
                 continue
+
+            # A rewrite may have moved an already annotated expression across an outer join.
+            if scope and expr.meta_get("nonnull"):
+                expr.meta.pop("nonnull")
 
             if scope and isinstance(expr, exp.TableColumn):
                 self._annotate_table_column(expr, scope)
@@ -534,7 +614,12 @@ class TypeAnnotator:
                 self._restore_dot_parts(expr)
 
                 if expr.type and expr.type.args.get("nullable") is False:
-                    expr.meta["nonnull"] = True
+                    if scope.is_null_extended(expr.table):
+                        # The schema or an inner projection may share this type.
+                        expr.type = expr.type.copy()
+                        expr.type.set("nullable", None)
+                    else:
+                        expr.meta["nonnull"] = True
                 continue
 
             if isinstance(expr, exp.SetOperation):
@@ -550,6 +635,36 @@ class TypeAnnotator:
                 self._set_type(expr, exp.DType.UNKNOWN)
 
             self._restore_dot_parts(expr)
+
+    def _bind_lambda_parameters(self, expression: exp.Lambda) -> None:
+        func = expression.parent
+        if not isinstance(func, LAMBDA_FUNCS):
+            return
+
+        param_types: list[exp.DataType | exp.DType | None]
+        if isinstance(func, exp.Reduce):
+            # The merge lambda takes the state and an element, the finish lambda the state
+            param_types = [func.args["initial"].type, element_type(func.this)]
+        elif isinstance(func, exp.ZipWith):
+            param_types = [element_type(func.this), element_type(func.expression)]
+        elif isinstance(func, exp.ArraySort):
+            param_types = [element_type(func.this)] * 2
+        else:
+            # Some dialects pass the element's position as a second parameter
+            param_types = [element_type(func.this), self.dialect.LAMBDA_INDEX_TYPE]
+
+        for param, dtype in zip(expression.expressions, param_types):
+            if not isinstance(param, exp.Identifier):
+                continue
+            if not self._overwrite_types and param.type and not param.is_type(exp.DType.UNKNOWN):
+                dtype = param.type
+            if not dtype:
+                continue
+
+            self._set_type(param, dtype)
+            for ref in _parameter_uses(expression, param.name):
+                if self._overwrite_types or ref.type is None or ref.is_type(exp.DType.UNKNOWN):
+                    self._set_type(ref, dtype)
 
     def _annotate_table_column(self, expression: exp.TableColumn, scope: Scope) -> None:
         source = scope.sources.get(expression.name)
@@ -743,7 +858,9 @@ class TypeAnnotator:
                     for (name, left_type), (_, right_type) in zip(left, right)
                 ]
 
-        self._setop_column_types[id(expression)] = columns
+        self._setop_column_types[id(expression)] = [
+            (name, _projected_type(dtype)) for name, dtype in columns
+        ]
 
     def _get_unpivot_column_types(
         self, pivot: exp.Pivot, src_types: dict[str, exp.DataType | exp.DType]
@@ -763,7 +880,9 @@ class TypeAnnotator:
 
             in_cols = in_src.expressions if isinstance(in_src, exp.Tuple) else [in_src]
             val_expr = seq_get(pivot.expressions, 0)
-            val_cols = val_expr.expressions if isinstance(val_expr, exp.Tuple) else [val_expr]
+            val_cols = (
+                val_expr.expressions if isinstance(val_expr, exp.Tuple) else pivot.expressions[:1]
+            )
             for val_col, in_col in zip(val_cols, in_cols):
                 # A chained operator's IN-list may name columns an earlier operator
                 # produced, which carry no annotation of their own
@@ -839,13 +958,18 @@ class TypeAnnotator:
         left_type = left.type.this if left.type else exp.DType.UNKNOWN
         right_type = right.type.this if right.type else exp.DType.UNKNOWN
 
+        operand_types = (left_type, right_type)
+
         # TODO (mypyc): should be isinstance(expression, (exp.Connector, exp.Predicate)) but
         # mypyc narrows the variable to the first type in a tuple/or isinstance check when
         # the types are sibling @trait classes, rejecting instances of the second type.
         if issubclass(type(expression), (exp.Connector, exp.Predicate)):
             self._set_type(expression, exp.DType.BOOLEAN)
-        elif (left_type, right_type) in self.binary_coercions:
-            self._set_type(expression, self.binary_coercions[(left_type, right_type)](left, right))
+        elif (coercion := self.binary_coercions.get(operand_types)) is not None:
+            self._set_type(expression, coercion(left, right))
+        elif operand_types in DATE_INTERVAL_PAIRS:
+            interval = right if right_type == exp.DType.INTERVAL else left
+            self._set_type(expression, _date_interval_type(interval, self.dialect))
         else:
             self._annotate_by_args(expression, left, right)
 
@@ -960,7 +1084,7 @@ class TypeAnnotator:
 
         if promote:
             this_type = result_type.this if isinstance(result_type, exp.DataType) else result_type
-            if this_type in exp.DataType.INTEGER_TYPES:
+            if this_type in exp.DataType.INTEGER_TYPES and this_type != exp.DType.BIGNUM:
                 self._set_type(expression, exp.DType.BIGINT)
             elif this_type in exp.DataType.FLOAT_TYPES:
                 self._set_type(expression, exp.DType.DOUBLE)
@@ -988,7 +1112,7 @@ class TypeAnnotator:
         return expression
 
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
-        bracket_arg = expression.expressions[0]
+        bracket_arg = expression.expressions[0].unnest()
         this = expression.this
 
         if isinstance(bracket_arg, exp.Slice):
@@ -999,6 +1123,29 @@ class TypeAnnotator:
             index = this.keys.index(bracket_arg)
             value = seq_get(this.values, index)
             self._set_type(expression, value.type if value else None)
+        elif this.is_type(exp.DType.MAP):
+            self._set_type(expression, seq_get(this.type.expressions, 1))
+        elif (
+            this.is_type(exp.DType.STRUCT) and (key := exp.unwrap_text_casts(bracket_arg)).is_string
+        ):
+
+            def field_name(name: str) -> str:
+                return self.dialect.normalize_identifier(exp.to_identifier(name, quoted=True)).name
+
+            name = field_name(key.name)
+            field = next(
+                (
+                    f
+                    for f in this.type.expressions
+                    if isinstance(f, exp.ColumnDef) and field_name(f.name) == name
+                ),
+                None,
+            )
+            self._set_type(expression, field.kind if field else None)
+        elif this.is_type(exp.DType.STRUCT) and bracket_arg.is_int:
+            index = bracket_arg.to_py() - expression.index_offset
+            field = seq_get(this.type.expressions, index) if index >= 0 else None
+            self._set_type(expression, field.kind if isinstance(field, exp.ColumnDef) else field)
         else:
             self._set_type(expression, exp.DType.UNKNOWN)
 
@@ -1022,6 +1169,13 @@ class TypeAnnotator:
                 if coerce_integer_operands
                 else exp.DType.BIGINT,
             )
+        elif (
+            self.dialect.PRIORITIZE_NON_LITERAL_TYPES
+            and left_type in exp.DataType.REAL_TYPES
+            and right_type in exp.DataType.REAL_TYPES
+            and _is_div_literal_operand(left) != _is_div_literal_operand(right)
+        ):
+            self._set_type(expression, right_type if _is_div_literal_operand(left) else left_type)
         else:
             self._set_type(expression, self._maybe_coerce(left_type, right_type))
             if expression.type and expression.type.this not in exp.DataType.REAL_TYPES:

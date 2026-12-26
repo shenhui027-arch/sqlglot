@@ -122,6 +122,63 @@ SELECT TRUE AS a FROM x GROUP BY 1;
 SELECT TRUE AS a FROM x AS x GROUP BY 1;
 
 # execute: false
+SELECT a, b, SUM(b) AS s FROM x GROUP BY 1, ROLLUP (2), CUBE (1, 2);
+SELECT x.a AS a, x.b AS b, SUM(x.b) AS s FROM x AS x GROUP BY x.a, ROLLUP (x.b), CUBE (x.a, x.b);
+
+# execute: false
+SELECT a, b, SUM(b) AS s FROM x GROUP BY GROUPING SETS ((1, 2), (1), ());
+SELECT x.a AS a, x.b AS b, SUM(x.b) AS s FROM x AS x GROUP BY GROUPING SETS ((x.a, x.b), (x.a), ());
+
+# title: nested positions stay when one is inside parentheses within ROLLUP or CUBE
+# execute: false
+SELECT a, b, SUM(b) AS s FROM x GROUP BY CUBE ((1, 2), 1);
+SELECT x.a AS a, x.b AS b, SUM(x.b) AS s FROM x AS x GROUP BY CUBE ((1, 2), 1);
+
+# title: nested positions stay when the GROUP BY also names a column
+# execute: false
+SELECT a FROM x GROUP BY ROLLUP (a, 1);
+SELECT x.a AS a FROM x AS x GROUP BY ROLLUP (x.a, 1);
+
+# title: nested positions stay when other numbers in a grouping can be values
+# execute: false
+# dialect: clickhouse
+SELECT COUNT(*) AS n FROM x GROUP BY ROLLUP ((a, 0));
+SELECT COUNT(*) AS n FROM x AS x GROUP BY ROLLUP ((x.a, 0));
+
+# title: nested positions stay when the projection is not a column
+# execute: false
+SELECT a + 1 AS c, SUM(b) AS s FROM x GROUP BY ROLLUP (1);
+SELECT x.a + 1 AS c, SUM(x.b) AS s FROM x AS x GROUP BY ROLLUP (1);
+
+# title: nested positions stay when two positions name the same column
+# execute: false
+SELECT a, a AS c FROM x GROUP BY ROLLUP (1), 2;
+SELECT x.a AS a, x.a AS c FROM x AS x GROUP BY ROLLUP (1), x.a;
+
+# title: nested positions stay when two positions name the same column, quoted or not
+# execute: false
+SELECT x."a" AS c, x.a AS d FROM x GROUP BY ROLLUP (1, 2);
+SELECT x."a" AS c, x.a AS d FROM x AS x GROUP BY ROLLUP (1, 2);
+
+# title: nested positions stay when BigQuery would read a column's table as a projection alias
+# execute: false
+# dialect: bigquery
+SELECT t.id AS t, COUNT(*) AS n FROM tbl AS t GROUP BY ROLLUP (1);
+SELECT t.id AS t, COUNT(*) AS n FROM tbl AS t GROUP BY ROLLUP (1);
+
+# title: Hive groups by the value of a number unless hive.groupby.position.alias is set
+# execute: false
+# dialect: hive
+SELECT a, b FROM x GROUP BY 1, ROLLUP (2);
+SELECT x.a AS a, x.b AS b FROM x AS x GROUP BY 1, ROLLUP (2);
+
+# title: nested positions stay when an earlier projection can expand to several columns
+# execute: false
+# dialect: duckdb
+SELECT MIN(COLUMNS(*)), a FROM x GROUP BY ROLLUP (2);
+SELECT MIN(COLUMNS(*)) AS _col_0, x.a AS a FROM x AS x GROUP BY ROLLUP (2);
+
+# execute: false
 # dialect: oracle
 SELECT t."col" FROM tbl t;
 SELECT T."col" AS "col" FROM TBL T;
@@ -356,6 +413,9 @@ SELECT _0._col_0 AS _col_0, _0._col_1 AS _col_1 FROM (VALUES (1, 2)) AS _0(_col_
 # execute: false
 select * from (values (1, 2)) x;
 SELECT x._col_0 AS _col_0, x._col_1 AS _col_1 FROM (VALUES (1, 2)) AS x(_col_0, _col_1);
+
+SELECT a, c FROM ((VALUES (1, 2)) AS v(a, d) JOIN y ON v.a = y.b);
+SELECT v.a AS a, y.c AS c FROM ((VALUES (1, 2)) AS v(a, d) JOIN y AS y ON v.a = y.b);
 
 # execute: false
 # schema: {"t": {"data": "INT"}}
@@ -1359,6 +1419,14 @@ SELECT CAST(c.f AS VARCHAR(MAX)) AS f, e AS e FROM a.b AS c, c.d AS e;
 # dialect: bigquery
 WITH cte AS (SELECT 1 AS col) SELECT * FROM cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE col = 1)) AS unnested;
 WITH cte AS (SELECT 1 AS col) SELECT cte.col AS col, unnested AS unnested FROM cte AS cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE cte.col = 1)) AS unnested;
+
+# dialect: bigquery
+SELECT a FROM x WHERE a IN UNNEST((SELECT ARRAY_AGG(b) FROM y));
+SELECT x.a AS a FROM x AS x WHERE x.a IN UNNEST((SELECT ARRAY_AGG(y.b) AS _col_0 FROM y AS y));
+
+# dialect: duckdb
+SELECT UNNEST((SELECT ARRAY_AGG(b) FROM y WHERE b = a)) AS v FROM x ORDER BY v;
+SELECT UNNEST((SELECT ARRAY_AGG(y.b) AS _col_0 FROM y AS y WHERE y.b = x.a)) AS v FROM x AS x ORDER BY v;
 
 # dialect: bigquery
 SELECT * FROM UNNEST(ARRAY<STRUCT<percentile STRING, value INT64, score FLOAT64>>[("p10", 1, 0.0)]);

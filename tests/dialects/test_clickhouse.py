@@ -2,17 +2,24 @@ from datetime import date, datetime, timezone
 from sqlglot import exp, parse_one
 from sqlglot.dialects import ClickHouse
 from sqlglot.expressions import convert
-from sqlglot.helper import logger as helper_logger
 from sqlglot.optimizer import traverse_scope
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 from tests.dialects.test_dialect import Validator
-from sqlglot.errors import ErrorLevel, ParseError
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 
 
 class TestClickhouse(Validator):
     dialect = "clickhouse"
+
+    def test_signed_literals(self):
+        self.validate_identity("SELECT -128, -(128), -(-128), - -128")
+        self.validate_identity("SELECT +1, +-1, +(-1), -+1")
+        self.validate_all(
+            "SELECT +'a', +s FROM (SELECT 'a' AS s) AS t",
+            write={"duckdb": "SELECT 'a', s FROM (SELECT 'a' AS s) AS t"},
+        )
 
     def test_xor_missing_arguments(self):
         for sql in ("SELECT xor()", "SELECT xor(;)", "SELECT xor(,)", "SELECT xor(0, xor())"):
@@ -20,11 +27,16 @@ class TestClickhouse(Validator):
                 with self.subTest(sql=sql, error_level=error_level), self.assertRaises(ParseError):
                     self.parse_one(sql, error_level=error_level)
 
-    def test_clickhouse(self):
-        self.validate_identity(
+    def test_nested_json_select(self):
+        query = self.validate_identity(
             "SELECT col.^nested, t.col2.^nested, t.col3.^nested.twice FROM t"
-        ).selects[0].assert_is(exp.NestedJSONSelect)
+        )
+        nested = query.selects[0].assert_is(exp.NestedJSONSelect)
+        self.assertEqual(str(nested), "col.^nested")
+        with self.assertRaises(UnsupportedError):
+            nested.sql("postgres", unsupported_level=ErrorLevel.RAISE)
 
+    def test_clickhouse(self):
         self.validate_identity(
             "cast(notEmpty(report_task_id)?report_task_id:'-1' AS text)",
             "CAST(CASE WHEN notEmpty(report_task_id) THEN report_task_id ELSE '-1' END AS String)",
@@ -185,6 +197,7 @@ class TestClickhouse(Validator):
             "toDayOfWeek(x)",
             read={
                 "": "DAYOFWEEK_ISO(x)",
+                "clickhouse": "DAYOFWEEK(x)",
                 "duckdb": "ISODOW(x)",
                 "snowflake": "DAYOFWEEKISO(x)",
             },
@@ -207,7 +220,20 @@ class TestClickhouse(Validator):
             },
             write={"duckdb": "EXTRACT(ISOYEAR FROM x)", "snowflake": "YEAROFWEEKISO(x)"},
         )
-        self.validate_identity("toDayOfWeek(x, 3)")
+        self.validate_all(
+            "toDayOfWeek(x, 2)",
+            read={"duckdb": "EXTRACT(DOW FROM x)", "clickhouse": "DAYOFWEEK(x, 2)"},
+        )
+        self.validate_all(
+            "toDayOfWeek(x, 3)",
+            read={"bigquery": "EXTRACT(DAYOFWEEK FROM x)", "clickhouse": "DAYOFWEEK(x, 3)"},
+        )
+        self.validate_identity("DAYOFWEEK(x, 0)", "toDayOfWeek(x, 0)")
+        self.validate_identity("DAYOFWEEK(x, 1, 'UTC')", "toDayOfWeek(x, 1, 'UTC')")
+        self.validate_transpile("DAYOFWEEK(x)", "ISODOW(x)", "duckdb")
+        self.validate_identity("DAY_OF_WEEK(x)", "toDayOfWeek(x)")
+        self.validate_identity("DAY_OF_WEEK(x, 2)", "toDayOfWeek(x, 2)")
+        self.validate_identity("DAY_OF_WEEK(x, 1, 'UTC')", "toDayOfWeek(x, 1, 'UTC')")
         self.validate_identity("toISOWeek(x, 'UTC')")
         self.validate_identity("toISOYear(x, 'UTC')")
         self.validate_identity("SELECT * FROM foo WHERE x GLOBAL IN (SELECT * FROM bar)")
@@ -635,7 +661,7 @@ class TestClickhouse(Validator):
             },
             write={
                 "clickhouse": "DATE_DIFF(DAY, a, b)",
-                "presto": "DATE_DIFF('DAY', a, b)",
+                "presto": "DATE_DIFF('DAY', DATE_TRUNC('DAY', a), DATE_TRUNC('DAY', b))",
                 "": "DATEDIFF(b, a, DAY)",
             },
         )
@@ -756,26 +782,6 @@ class TestClickhouse(Validator):
                 "clickhouse": "SELECT loyalty, count() FROM hits LEFT SEMI JOIN users USING (UserID)"
                 " GROUP BY loyalty ORDER BY loyalty ASC"
             },
-        )
-        self.validate_all(
-            "SELECT quantile(0.5)(a)",
-            read={
-                "duckdb": "SELECT quantile(a, 0.5)",
-                "clickhouse": "SELECT median(a)",
-            },
-            write={
-                "clickhouse": "SELECT quantile(0.5)(a)",
-            },
-        )
-        self.validate_all(
-            "SELECT quantiles(0.5, 0.4)(a)",
-            read={"duckdb": "SELECT quantile(a, [0.5, 0.4])"},
-            write={"clickhouse": "SELECT quantiles(0.5, 0.4)(a)"},
-        )
-        self.validate_all(
-            "SELECT quantiles(0.5)(a)",
-            read={"duckdb": "SELECT quantile(a, [0.5])"},
-            write={"clickhouse": "SELECT quantiles(0.5)(a)"},
         )
 
         self.validate_all(
@@ -1917,6 +1923,31 @@ LIFETIME(MIN 0 MAX 0)""",
         self.validate_identity("DROP TABLE t SYNC")
         self.validate_identity("DROP DATABASE IF EXISTS d SYNC")
 
+    def test_quantile(self):
+        for name, median, kind, duckdb in (
+            ("quantile", "median", exp.ApproxQuantile, "APPROX_QUANTILE"),
+            ("quantileExact", "medianExact", exp.Quantile, "QUANTILE"),
+        ):
+            with self.subTest(name=name):
+                query = f"SELECT {name}(0.9)(1)"
+                self.assertIs(type(self.validate_identity(query).selects[0]), kind)
+                self.validate_all(
+                    query,
+                    read={"duckdb": f"SELECT {duckdb}(1, 0.9)"},
+                    write={"duckdb": f"SELECT {duckdb}(1, 0.9)"},
+                )
+                for call in (f"{name}(1)", f"{name}()(1)", f"{median}(1)"):
+                    self.validate_identity(f"SELECT {call}", f"SELECT {name}(0.5)(1)")
+
+        for name, duckdb in (("quantiles", "APPROX_QUANTILE"), ("quantilesExact", "QUANTILE")):
+            for levels in ("0.5", "0.5, 0.4"):
+                query = f"SELECT {name}({levels})(1)"
+                self.validate_all(
+                    query,
+                    read={"duckdb": f"SELECT {duckdb}(1, [{levels}])"},
+                    write={"clickhouse": query},
+                )
+
     def test_agg_functions(self):
         def extract_agg_func(query):
             return parse_one(query, read="clickhouse").selects[0].this
@@ -2075,6 +2106,47 @@ LIFETIME(MIN 0 MAX 0)""",
                         f"SELECT {func_name}(SECOND, 1, bar, 'UTC')",
                     )
 
+    def test_date_diff_units(self):
+        start = "CAST('2021-12-29' AS DATE)"
+        end = "CAST('2022-01-01' AS DATE)"
+        dates = f"{start}, {end}"
+        for alias, unit in (
+            ("ns", "NANOSECOND"),
+            ("u", "MICROSECOND"),
+            ("ms", "MILLISECOND"),
+            ("ss", "SECOND"),
+            ("n", "MINUTE"),
+            ("hh", "HOUR"),
+            ("dd", "DAY"),
+            ("wk", "WEEK"),
+            ("weeks", "WEEK"),
+            ("m", "MONTH"),
+            ("M", "MONTH"),
+            ("mm", "MONTH"),
+            ("q", "QUARTER"),
+            ("yy", "YEAR"),
+        ):
+            with self.subTest(alias=alias):
+                self.validate_identity(
+                    f"SELECT dateDiff('{alias}', {dates})", f"SELECT DATE_DIFF({unit}, {dates})"
+                )
+
+        for name in ("dateDiff", "date_diff", "timestampDiff", "TIMESTAMP_DIFF"):
+            self.validate_all(
+                f"SELECT {name}(m, {dates})",
+                write={
+                    "clickhouse": f"SELECT DATE_DIFF(MONTH, {dates})",
+                    "doris": f"SELECT TIMESTAMPDIFF(MONTH, DATE_TRUNC({start}, 'MONTH'), DATE_TRUNC({end}, 'MONTH'))",
+                    "duckdb": f"SELECT DATE_DIFF('MONTH', {dates})",
+                },
+            )
+
+        self.validate_identity(f"SELECT DATE_DIFF(CONCAT('m', 'm'), {dates}, 'UTC')")
+        for column in ('"m"', "t.m", "us", "u"):
+            self.validate_identity(
+                f"SELECT DATE_DIFF({column}, {dates}) FROM (SELECT 'day' AS m, 'day' AS us, 'day' AS u) AS t"
+            )
+
     def test_convert(self):
         self.assertEqual(
             convert(date(2020, 1, 1)).sql(dialect=self.dialect), "toDate('2020-01-01')"
@@ -2200,6 +2272,16 @@ LIFETIME(MIN 0 MAX 0)""",
         self.validate_identity(
             "SELECT * FROM arrays_test ARRAY JOIN [1, 2, 3] AS arr_external1, ['a', 'b', 'c'] AS arr_external2, splitByString(',', 'asd,qwerty,zxc') AS arr_external3"
         )
+        self.validate_identity(
+            "CREATE MATERIALIZED VIEW mv TO dst AS SELECT x FROM t "
+            "ARRAY JOIN (JSONExtractKeysAndValuesRaw(s)).2 AS x"
+        ).assert_is(exp.Create)
+        self.validate_identity("SELECT x FROM t ARRAY JOIN JSONExtractKeysAndValuesRaw(s).2 AS x")
+        self.validate_identity("SELECT x, y FROM t LEFT ARRAY JOIN tup.2 AS x, arr[1] AS y")
+        self.validate_identity(
+            "SELECT x, y FROM t INNER ARRAY JOIN (identity(arr))[1] AS x, identity(tup).a AS y"
+        )
+        self.validate_identity("SELECT x FROM t ARRAY JOIN arr ARRAY JOIN arr AS x")
 
     def test_traverse_scope(self):
         sql = "SELECT * FROM t FINAL"
@@ -2256,6 +2338,23 @@ LIFETIME(MIN 0 MAX 0)""",
             },
         )
 
+        self.validate_identity(
+            "SELECT groupConcat(part_name, ', ') FROM t",
+            "SELECT groupConcat(', ')(part_name) FROM t",
+        )
+        self.validate_identity(
+            "SELECT GROUP_CONCAT(', ')(DISTINCT part_name) FROM t",
+            "SELECT groupConcat(', ')(DISTINCT part_name) FROM t",
+        )
+        self.validate_all(
+            "SELECT GROUP_CONCAT(DISTINCT part_name, ', ') FROM t",
+            write={
+                "clickhouse": "SELECT groupConcat(', ')(DISTINCT part_name) FROM t",
+                "mysql": "SELECT GROUP_CONCAT(DISTINCT part_name SEPARATOR ', ') FROM t",
+                "doris": "SELECT GROUP_CONCAT(DISTINCT part_name, ', ') FROM t",
+            },
+        )
+
     def test_functions(self):
         self.validate_identity("SELECT TRANSFORM(foo, [1, 2], ['first', 'second']) FROM table")
         self.validate_identity(
@@ -2272,27 +2371,16 @@ LIFETIME(MIN 0 MAX 0)""",
         )
 
     def test_array_offset(self):
-        with self.assertLogs(helper_logger) as cm:
-            self.validate_all(
-                "SELECT col[1]",
-                write={
-                    "bigquery": "SELECT col[0]",
-                    "duckdb": "SELECT col[1]",
-                    "hive": "SELECT col[0]",
-                    "clickhouse": "SELECT col[1]",
-                    "presto": "SELECT col[1]",
-                },
-            )
-
-            self.assertEqual(
-                cm.output,
-                [
-                    "INFO:sqlglot:Applying array index offset (-1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                    "INFO:sqlglot:Applying array index offset (1)",
-                ],
-            )
+        self.validate_all(
+            "SELECT col[1]",
+            write={
+                "bigquery": "SELECT col[1]",
+                "duckdb": "SELECT col[1]",
+                "hive": "SELECT col[1]",
+                "clickhouse": "SELECT col[1]",
+                "presto": "SELECT col[1]",
+            },
+        )
 
     def test_to_start_of(self):
         for unit in ("SECOND", "DAY", "MONTH", "YEAR"):
@@ -2347,6 +2435,13 @@ LIFETIME(MIN 0 MAX 0)""",
 
     def test_array_sort(self):
         self.validate_identity("SELECT arraySort(y -> -y, x), arrayReverseSort(y -> -y, x)")
+
+    def test_array_min_max(self):
+        for name in ("arrayMin", "arrayMax"):
+            self.validate_identity(f"SELECT {name}(x -> x * 2, [1, 3, 2])")
+            self.validate_identity(f"SELECT {name}((x, y) -> x - y, [1, 3, 2], [3, 1, 2])")
+            with self.assertRaises(ParseError):
+                self.parse_one(f"SELECT {name}()")
 
     def test_array_remove(self):
         self.validate_all(
@@ -2405,6 +2500,9 @@ LIFETIME(MIN 0 MAX 0)""",
 
     def test_sql_security(self):
         stmts = [
+            "CREATE VIEW v (a Int32) DEFINER=default SQL SECURITY DEFINER AS SELECT 1 AS a",
+            "CREATE VIEW v DEFINER=alice SQL SECURITY DEFINER AS SELECT 1",
+            'CREATE VIEW v DEFINER="Alice-Smith" SQL SECURITY DEFINER AS SELECT 1',
             "CREATE VIEW v DEFINER='alice' SQL SECURITY DEFINER AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER='alice' AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER=CURRENT_USER AS SELECT 1",
@@ -2418,7 +2516,7 @@ LIFETIME(MIN 0 MAX 0)""",
         ]
         for stmt in stmts:
             with self.subTest(stmt):
-                self.validate_identity(stmt)
+                self.assertIsInstance(self.validate_identity(stmt), (exp.Create, exp.Alter))
 
     def test_refreshable_materialized_view(self):
         statements = [

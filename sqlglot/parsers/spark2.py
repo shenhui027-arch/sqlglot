@@ -33,6 +33,7 @@ def build_int_div(args: list) -> exp.IntDiv | exp.Paren:
 
 class Spark2Parser(HiveParser):
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
+    COMPARISON_OPERATORS = {**HiveParser.EQUALITY, **HiveParser.COMPARISON}
 
     NORMALIZE_DECIMAL_LITERALS = False
     DECIMAL_LITERALS_ALLOW_NEGATIVE_SCALE = True
@@ -40,12 +41,41 @@ class Spark2Parser(HiveParser):
     CHANGE_COLUMN_ALTER_SYNTAX = True
     PIVOT_COLUMN_NAMING = "agg_name_if_multiple"
 
+    VALUES_FOLLOWED_BY_PAREN = True
+
+    SUBQUERY_TOKENS = HiveParser.SUBQUERY_TOKENS | {TokenType.VALUES}
+
+    VALUES_CLAUSE_START_TOKENS = HiveParser.VALUES_CLAUSE_START_TOKENS | {
+        TokenType.NUMBER,
+        TokenType.STRING,
+        TokenType.NULL,
+        TokenType.TRUE,
+        TokenType.FALSE,
+    }
+
     FUNC_TOKENS = HiveParser.FUNC_TOKENS | {TokenType.AND, TokenType.OR, TokenType.DIV}
+
+    ID_VAR_TOKENS = HiveParser.ID_VAR_TOKENS | {
+        TokenType.CROSS,
+        TokenType.INNER,
+        TokenType.INSERT,
+        TokenType.OUTER,
+    }
+
+    ALIAS_TOKENS = HiveParser.ALIAS_TOKENS | {TokenType.INSERT}
+
+    TABLE_ALIAS_TOKENS = HiveParser.TABLE_ALIAS_TOKENS | {TokenType.INSERT}
+
+    UNARY_PARSERS = {
+        **HiveParser.UNARY_PARSERS,
+        TokenType.PLUS: lambda self: self._parse_unary_plus(),
+    }
 
     FUNCTIONS = {
         **HiveParser.FUNCTIONS,
         "AGGREGATE": exp.Reduce.from_arg_list,
         "ARRAY_SORT": build_array_sort_nulls_last,
+        "BIGINT": build_as_cast("bigint"),
         "BOOLEAN": build_as_cast("boolean"),
         "DATE": build_as_cast("date"),
         "DATE_TRUNC": lambda args: exp.TimestampTrunc(
@@ -59,7 +89,7 @@ class Spark2Parser(HiveParser):
         "ELEMENT_AT": lambda args: exp.Bracket(
             this=seq_get(args, 0),
             expressions=ensure_list(seq_get(args, 1)),
-            offset=1,
+            source_offset=1,
             safe=False,
         ),
         "FLOAT": build_as_cast("float"),
@@ -78,6 +108,12 @@ class Spark2Parser(HiveParser):
         "LTRIM": lambda args: build_trim(args, reverse_args=True),
         "INT": build_as_cast("int"),
         "MAP_FROM_ARRAYS": exp.Map.from_arg_list,
+        "MONTHS_BETWEEN": lambda args: exp.MonthsBetween(
+            this=seq_get(args, 0),
+            expression=seq_get(args, 1),
+            roundoff=seq_get(args, 2),
+            uses_string_timezones=True,
+        ),
         "RIGHT": lambda args: exp.Right(
             this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=True
         ),
@@ -125,6 +161,46 @@ class Spark2Parser(HiveParser):
         "SHUFFLE_HASH": lambda self: self._parse_join_hint("SHUFFLE_HASH"),
         "SHUFFLE_REPLICATE_NL": lambda self: self._parse_join_hint("SHUFFLE_REPLICATE_NL"),
     }
+
+    def _wrap_predicate_operand(self, this: exp.Expr | None) -> exp.Expr | None:
+        if isinstance(this, exp.Binary) and isinstance(this, (exp.Predicate, exp.Escape)):
+            return exp.Paren(this=this)
+        return this
+
+    def _parse_statement(self) -> exp.Expr | None:
+        if self._is_values_identifier() and (query := self._try_parse(self._parse_select)):
+            return self._parse_query_modifiers(query)
+
+        return super()._parse_statement()
+
+    def _parse_equality(self, parse_is: bool = True) -> exp.Expr | None:
+        # Spark groups comparisons left to right before applying a range predicate.
+        this = self._parse_bitwise()
+        while self._match_set(self.COMPARISON_OPERATORS):
+            comments = self._prev_comments
+            this = self._build_predicate(
+                self.COMPARISON_OPERATORS[self._prev.token_type],
+                self._wrap_predicate_operand(this),
+                self._wrap_predicate_operand(self._parse_bitwise()),
+                comments=comments,
+            )
+
+        if parse_is and (
+            self._curr.token_type in self.RANGE_PARSERS
+            or self._curr.token_type in self.IS_PREDICATE_TOKENS
+        ):
+            return self._parse_range(self._wrap_predicate_operand(this), parse_is=True)
+        return this
+
+    def _parse_range_rhs(self) -> exp.Expr | None:
+        return self._wrap_predicate_operand(self._parse_equality(parse_is=False))
+
+    def _parse_unary_plus(self) -> exp.Expr | None:
+        operand = self._parse_unary()
+        # In -+2147483648, the plus prevents the minus from being part of the integer literal.
+        if isinstance(operand, exp.Literal) and not operand.is_string and operand.this.isdecimal():
+            return self.expression(exp.Pos(this=operand))
+        return operand
 
     def _parse_property(self) -> exp.Expr | list[exp.Expr] | None:
         if self._match_text_seq("OPTIONS", "(", advance=False):

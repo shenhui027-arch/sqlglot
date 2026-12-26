@@ -109,7 +109,13 @@ def _ts_or_ds_to_date_sql(self: MySQLGenerator, expression: exp.TsOrDsToDate) ->
     return _str_to_date_sql(self, expression) if time_format else self.func("DATE", expression.this)
 
 
+def _unsupported_percentile_sql(self: MySQLGenerator, expression: exp.Func) -> str:
+    self.unsupported(f"MySQL does not support {expression.sql_name()}")
+    return self.function_fallback_sql(expression)
+
+
 class MySQLGenerator(generator.Generator):
+    DAYOFWEEK_NAME = "DAYOFWEEK"
     BYTE_STRING_FUNCTION = "UNHEX"
     VARIANCE_NAME = "VAR_SAMP"
     SELECT_KINDS = ()
@@ -125,6 +131,7 @@ class MySQLGenerator(generator.Generator):
     INTERVAL_ALLOWS_PLURAL_FORM = False
     LOCKING_READS_SUPPORTED = True
     CAST_TO_INT_ROUNDS = True
+    INT_DIV_OPERATOR: str | None = "DIV"
     NULL_ORDERING_SUPPORTED: bool | None = None
     JOIN_HINTS = False
     TABLE_HINTS = True
@@ -174,7 +181,7 @@ class MySQLGenerator(generator.Generator):
         exp.DateTrunc: _date_trunc_sql,
         exp.Day: remove_ts_or_ds_to_date(),
         exp.DayOfMonth: remove_ts_or_ds_to_date(rename_func("DAYOFMONTH")),
-        exp.DayOfWeek: remove_ts_or_ds_to_date(rename_func("DAYOFWEEK")),
+        exp.DayOfWeek: remove_ts_or_ds_to_date(generator.Generator.dayofweek_sql),
         exp.DayOfYear: remove_ts_or_ds_to_date(rename_func("DAYOFYEAR")),
         exp.GroupConcat: lambda self, e: (
             f"""GROUP_CONCAT({self.sql(e, "this")} SEPARATOR {self.sql(e, "separator") or "','"})"""
@@ -192,6 +199,8 @@ class MySQLGenerator(generator.Generator):
         exp.NullSafeEQ: lambda self, e: self.binary(e, "<=>"),
         exp.NullSafeNEQ: lambda self, e: f"NOT {self.binary(e, '<=>')}",
         exp.NumberToStr: rename_func("FORMAT"),
+        exp.PercentileCont: _unsupported_percentile_sql,
+        exp.PercentileDisc: _unsupported_percentile_sql,
         exp.Pivot: no_pivot_sql,
         exp.Select: transforms.preprocess(
             [
@@ -672,20 +681,6 @@ class MySQLGenerator(generator.Generator):
     def dpipe_sql(self, expression: exp.DPipe) -> str:
         return self.func("CONCAT", *expression.flatten())
 
-    def intdiv_sql(self, expression: exp.IntDiv) -> str:
-        this = self.sql(exp._wrap(expression.this, exp.Binary))
-        divisor = self.sql(exp._wrap(expression.expression, exp.Binary))
-        sql = f"{this} {self.maybe_comment('DIV', comments=expression.comments)} {divisor}"
-
-        parent = expression.parent
-        if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
-            isinstance(parent, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod))
-            and parent.expression is expression
-        ):
-            return f"({sql})"
-
-        return sql
-
     def extract_sql(self, expression: exp.Extract) -> str:
         unit = expression.name
         if unit and unit.lower() == "epoch":
@@ -720,7 +715,7 @@ class MySQLGenerator(generator.Generator):
 
         if to:
             expression.to.set("this", to)
-        return super().cast_sql(expression)
+        return super().cast_sql(expression, safe_prefix=safe_prefix)
 
     def show_sql(self, expression: exp.Show) -> str:
         this = f" {expression.name}"

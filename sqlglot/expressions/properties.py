@@ -129,6 +129,10 @@ class DatabaseProperty(Property):
     arg_types = {}
 
 
+class DeferBindingProperty(Property):
+    arg_types = {"this": False}
+
+
 class DefinerProperty(Property):
     arg_types = {"this": True}
     _hash_raw_args = True
@@ -483,6 +487,7 @@ class SemanticView(Expression):
         "dimensions": False,
         "facts": False,
         "where": False,
+        "dimensions_first": False,
     }
 
 

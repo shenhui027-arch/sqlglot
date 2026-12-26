@@ -49,6 +49,7 @@ class TokenType(IntEnum):
     EQ = auto()
     NEQ = auto()
     NULLSAFE_EQ = auto()
+    LT_EQ_GT = auto()
     COLON_EQ = auto()
     COLON_GT = auto()
     NCOLON_GT = auto()
@@ -585,10 +586,11 @@ class TokenizerCore:
         "tokens_preceding_hint",
         "has_bit_strings",
         "has_hex_strings",
+        "hex_string_whitespace",
         "numeric_literals",
         "var_single_tokens",
         "string_escapes_allowed_in_raw_strings",
-        "heredoc_tag_is_identifier",
+        "heredoc_tag_pattern",
         "heredoc_string_alternative",
         "keyword_trie",
         "numbers_can_be_underscore_separated",
@@ -623,10 +625,11 @@ class TokenizerCore:
         tokens_preceding_hint: set[TokenType],
         has_bit_strings: bool,
         has_hex_strings: bool,
+        hex_string_whitespace: re.Pattern[str] | None,
         numeric_literals: dict[str, str],
         var_single_tokens: set[str],
         string_escapes_allowed_in_raw_strings: bool,
-        heredoc_tag_is_identifier: bool,
+        heredoc_tag_pattern: re.Pattern[str] | None,
         heredoc_string_alternative: TokenType,
         keyword_trie: dict,
         numbers_can_be_underscore_separated: bool,
@@ -658,10 +661,11 @@ class TokenizerCore:
         self.tokens_preceding_hint = tokens_preceding_hint
         self.has_bit_strings = has_bit_strings
         self.has_hex_strings = has_hex_strings
+        self.hex_string_whitespace = hex_string_whitespace
         self.numeric_literals = numeric_literals
         self.var_single_tokens = var_single_tokens
         self.string_escapes_allowed_in_raw_strings = string_escapes_allowed_in_raw_strings
-        self.heredoc_tag_is_identifier = heredoc_tag_is_identifier
+        self.heredoc_tag_pattern = heredoc_tag_pattern
         self.heredoc_string_alternative = heredoc_string_alternative
         self.keyword_trie = keyword_trie
         self.numbers_can_be_underscore_separated = numbers_can_be_underscore_separated
@@ -1200,28 +1204,18 @@ class TokenizerCore:
             elif token_type == TokenType.BIT_STRING:
                 base = 2
             elif token_type == TokenType.HEREDOC_STRING:
-                self._advance()
-
-                if self._char == end:
-                    tag = ""
+                if self.heredoc_tag_pattern:
+                    match = self.heredoc_tag_pattern.match(self.sql, self._current)
+                    tag = match[0] if match else ""
+                    if not self.sql.startswith(end, self._current + len(tag)):
+                        self._add(self.heredoc_string_alternative)
+                        return True
+                    for _ in tag:
+                        self._advance()
+                    self._advance(len(end))
                 else:
-                    tag = self._extract_string(
-                        end,
-                        raw_string=True,
-                        raise_unmatched=not self.heredoc_tag_is_identifier,
-                    )
-
-                if (
-                    tag
-                    and self.heredoc_tag_is_identifier
-                    and (self._end or tag.isdigit() or any(c.isspace() for c in tag))
-                ):
-                    if not self._end:
-                        self._advance(-1)
-
-                    self._advance(-len(tag))
-                    self._add(self.heredoc_string_alternative)
-                    return True
+                    self._advance()
+                    tag = "" if self._char == end else self._extract_string(end, raw_string=True)
 
                 end = f"{start}{tag}{end}"
         else:
@@ -1238,8 +1232,12 @@ class TokenizerCore:
 
         if base and text:
             try:
-                int(text, base)
-            except Exception:
+                if base == 16 and self.hex_string_whitespace:
+                    text = self.hex_string_whitespace.sub("", text)
+                    bytes.fromhex(text)
+                else:
+                    int(text, base)
+            except ValueError:
                 raise TokenError(
                     f"Numeric string contains invalid characters from {self._line}:{self._start}"
                 )
@@ -1417,7 +1415,6 @@ class TokenizerCore:
         delimiter: str,
         escapes: set[str] | None = None,
         raw_string: bool = False,
-        raise_unmatched: bool = True,
         bytes_literal: bool = False,
     ) -> str:
         """
@@ -1527,13 +1524,11 @@ class TokenizerCore:
             else:
                 if self._chars(delim_size) == delimiter:
                     if delim_size > 1:
-                        self._advance(delim_size - 1)
+                        for _ in range(delim_size - 1):
+                            self._advance()
                     break
 
                 if self._end:
-                    if not raise_unmatched:
-                        return text + self._char
-
                     raise TokenError(f"Missing {delimiter} from {self._line}:{self._start}")
 
                 current = self._current - 1

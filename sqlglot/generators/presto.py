@@ -37,19 +37,6 @@ from sqlglot.transforms import unqualify_columns
 DATE_ADD_OR_SUB = t.Union[exp.DateAdd, exp.TimestampAdd, exp.DateSub]
 
 
-def _sha2_digest_sql(self: PrestoGenerator, expression: exp.SHA2Digest) -> str:
-    length = expression.text("length") or "256"
-    if length not in ("256", "512"):
-        self.unsupported(f"SHA{length} is not supported in Presto")
-
-    this = expression.this
-    if this.is_type(*exp.DataType.TEXT_TYPES):
-        # the native digest takes VARBINARY, so a text-typed argument needs encoding
-        this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
-
-    return self.func(f"SHA{length}", this)
-
-
 def _initcap_sql(self: PrestoGenerator, expression: exp.Initcap) -> str:
     delimiters = expression.expression
     if delimiters and not (
@@ -153,21 +140,16 @@ def _unix_to_time_sql(self: PrestoGenerator, expression: exp.UnixToTime) -> str:
     return f"FROM_UNIXTIME(CAST({timestamp} AS DOUBLE) / POW(10, {scale}))"
 
 
-def _to_int(self: PrestoGenerator, expression: exp.Expr) -> exp.Expr:
-    if not expression.type:
-        from sqlglot.optimizer.annotate_types import annotate_types
-
-        annotate_types(expression, dialect=self.dialect)
-    if expression.type and expression.type.this not in exp.DataType.INTEGER_TYPES:
-        return exp.cast(expression, to=exp.DType.BIGINT)
-    return expression
-
-
 def _date_delta_sql(
     name: str, negate_interval: bool = False
 ) -> t.Callable[[PrestoGenerator, DATE_ADD_OR_SUB], str]:
     def _delta_sql(self: PrestoGenerator, expression: DATE_ADD_OR_SUB) -> str:
-        interval = _to_int(self, expression.expression)
+        interval = expression.expression
+        # Presto can retain DOUBLE for computed intervals (e.g. Spark FLOOR returns BIGINT).
+        if (
+            interval.type and not isinstance(interval, (exp.Column, exp.Cast, exp.Literal))
+        ) or not self._with_inferred_type(interval).is_type(*exp.DataType.INTEGER_TYPES):
+            interval = exp.cast(interval, exp.DType.BIGINT)
         return self.func(
             name,
             unit_to_str(expression),
@@ -265,6 +247,7 @@ def amend_exploded_column_table(expression: exp.Expr) -> exp.Expr:
 
 
 class PrestoGenerator(generator.Generator):
+    DAYOFWEEK_ZERO_BASED = True
     SELECT_KINDS = ()
     SUPPORTS_EXECUTE_IMMEDIATE = False
     SUPPORTS_DECODE_CASE = False
@@ -361,7 +344,6 @@ class PrestoGenerator(generator.Generator):
             f"CAST(DATE_FORMAT({self.sql(e, 'this')}, {type(self.dialect).DATEINT_FORMAT}) AS INT)"
         ),
         exp.DateSub: _date_delta_sql("DATE_ADD", negate_interval=True),
-        exp.DayOfWeek: lambda self, e: f"(({self.func('DAY_OF_WEEK', e.this)} % 7) + 1)",
         exp.DayOfWeekIso: rename_func("DAY_OF_WEEK"),
         exp.Decode: lambda self, e: encode_decode_sql(self, e, "FROM_UTF8"),
         exp.DiToDate: lambda self, e: (
@@ -413,7 +395,6 @@ class PrestoGenerator(generator.Generator):
         exp.StrToTime: _str_to_time_sql,
         exp.StructExtract: struct_extract_sql,
         exp.Table: transforms.preprocess([transforms.unnest_generate_series]),
-        exp.Timestamp: no_timestamp_sql,
         exp.TimestampAdd: _date_delta_sql("DATE_ADD"),
         exp.TimestampTrunc: timestamptrunc_sql(),
         exp.TimeStrToDate: timestrtotime_sql,
@@ -446,10 +427,10 @@ class PrestoGenerator(generator.Generator):
         # similar, deemed overengineering for this subtle semantic difference.
         exp.Trunc: rename_func("TRUNCATE"),
         exp.Xor: bool_xor_sql,
-        exp.MD5Digest: rename_func("MD5"),
-        exp.SHA: rename_func("SHA1"),
-        exp.SHA1Digest: rename_func("SHA1"),
-        exp.SHA2Digest: _sha2_digest_sql,
+        exp.MD5: lambda self, e: self._hash_sql("MD5", e, hex_output=True),
+        exp.MD5Digest: lambda self, e: self._hash_sql("MD5", e),
+        exp.SHA: lambda self, e: self._hash_sql("SHA1", e, hex_output=True),
+        exp.SHA1Digest: lambda self, e: self._hash_sql("SHA1", e),
         exp.Substring: rename_func("SUBSTR"),
     }
 
@@ -521,11 +502,45 @@ class PrestoGenerator(generator.Generator):
             expression.set("expressions", None)
         return super().datatype_sql(expression)
 
+    def _greatest_least_sql(self, expression: exp.Greatest | exp.Least, array_func: str) -> str:
+        if not expression.expressions or expression.args.get("ignore_nulls") is False:
+            return self.function_fallback_sql(expression)
+
+        array = self.func(
+            "ARRAY",
+            expression.this,
+            *expression.expressions,
+            prefix="[",
+            suffix="]",
+            normalize=False,
+        )
+        # Presto disallows lambdas in GROUP BY. Removing duplicates does not affect extrema.
+        return self.func(array_func, self.func("ARRAY_EXCEPT", array, "ARRAY[NULL]"))
+
+    def greatest_sql(self, expression: exp.Greatest) -> str:
+        return self._greatest_least_sql(expression, "ARRAY_MAX")
+
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._greatest_least_sql(expression, "ARRAY_MIN")
+
+    def timestamp_sql(self, expression: exp.Timestamp) -> str:
+        zone = expression.args.get("zone")
+        if expression.args.get("with_tz") and zone:
+            this = expression.this
+            if this.is_string or this.is_type(*exp.DataType.TEXT_TYPES, exp.DType.DATE):
+                this = exp.cast(this, exp.DType.TIMESTAMP)
+            return self.func("WITH_TIMEZONE", this, zone)
+        return no_timestamp_sql(self, expression)
+
     def exists_sql(self, expression: exp.Exists) -> str:
         if expression.expression:
             return self.func("ANY_MATCH", expression.this, expression.expression)
 
         return super().exists_sql(expression)
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        # ISO Sunday is 7, so modulo 7 gives Sunday = 0.
+        return self.sql(exp.paren(exp.DayOfWeekIso(this=expression.this) % 7, copy=False))
 
     def extract_sql(self, expression: exp.Extract) -> str:
         date_part = expression.name
@@ -579,40 +594,39 @@ class PrestoGenerator(generator.Generator):
         this = expression.this
         is_json = expression.args.get("is_json")
 
-        if this and not (is_json or this.type):
-            from sqlglot.optimizer.annotate_types import annotate_types
-
-            this = annotate_types(this, dialect=self.dialect)
-
-        if not (is_json or this.is_type(exp.DType.JSON)):
+        if not (is_json or self._with_inferred_type(this).is_type(exp.DType.JSON)):
             this.replace(exp.cast(this, exp.DType.JSON))
 
         return self.function_fallback_sql(expression)
 
-    def md5_sql(self, expression: exp.MD5) -> str:
+    def _hash_sql(self, name: str, expression: exp.Func, *, hex_output: bool = False) -> str:
         this = expression.this
-
-        if not this.type:
-            from sqlglot.optimizer.annotate_types import annotate_types
-
-            this = annotate_types(this, dialect=self.dialect)
-
-        if this.is_type(*exp.DataType.TEXT_TYPES):
+        type_source = this if this.type else this.unnest()
+        if type_source.is_string:
             this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
+        elif type_source.is_type(*exp.DataType.TEXT_TYPES) or (
+            hex_output and (not type_source.type or type_source.is_type(exp.DType.UNKNOWN))
+        ):
+            if type_source.is_type(exp.DType.CHAR, exp.DType.NCHAR):
+                this = exp.cast(this, exp.DType.VARCHAR)
+            # CAST accepts both VARCHAR and VARBINARY. Even an inferred VARCHAR can be
+            # binary at runtime, e.g. CONCAT or SUBSTR on VARBINARY.
+            this = exp.cast(this, exp.DType.VARBINARY)
 
-        return self.func("LOWER", self.func("TO_HEX", self.func("MD5", self.sql(this))))
+        digest = self.func(name, this, *expression.expressions)
+        return self.func("LOWER", self.func("TO_HEX", digest)) if hex_output else digest
 
-    def sha2_sql(self, expression: exp.SHA2) -> str:
+    def sha2_sql(self, expression: exp.SHA2 | exp.SHA2Digest) -> str:
         length = expression.text("length") or "256"
         if length not in ("256", "512"):
             self.unsupported(f"SHA{length} is not supported in Presto")
 
-        this = expression.this
+        return self._hash_sql(
+            f"SHA{length}", expression, hex_output=isinstance(expression, exp.SHA2)
+        )
 
-        if this.is_type(*exp.DataType.TEXT_TYPES):
-            this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
-
-        return self.func("LOWER", self.func("TO_HEX", self.func(f"SHA{length}", self.sql(this))))
+    def sha2digest_sql(self, expression: exp.SHA2Digest) -> str:
+        return self.sha2_sql(expression)
 
     def timetostr_sql(self, expression: exp.TimeToStr) -> str:
         if expression.args.get("joda"):
@@ -655,18 +669,14 @@ class PrestoGenerator(generator.Generator):
         return super().bracket_sql(expression)
 
     def struct_sql(self, expression: exp.Struct) -> str:
-        if not expression.type:
-            from sqlglot.optimizer.annotate_types import annotate_types
-
-            annotate_types(expression, dialect=self.dialect)
-
+        self._with_inferred_type(expression)
         values: list[str] = []
         schema: list[str] = []
         unknown_type = False
 
         for e in expression.expressions:
             if isinstance(e, exp.PropertyEQ):
-                if e.type and e.type.is_type(exp.DType.UNKNOWN):
+                if not e.type or e.is_type(exp.DType.UNKNOWN):
                     unknown_type = True
                 else:
                     schema.append(f"{self.sql(e, 'this')} {self.sql(e.type)}")
@@ -701,6 +711,15 @@ class PrestoGenerator(generator.Generator):
             if is_float(this.name):
                 return f"({this.name} * INTERVAL {span})"
         return super().interval_sql(expression)
+
+    def show_sql(self, expression: exp.Show) -> str:
+        target = self.sql(expression, "target")
+        target = f" FOR {target}" if target else ""
+        from_ = self.sql(expression, "from_")
+        from_ = f" FROM {from_}" if from_ else ""
+        like = self.sql(expression, "like")
+        like = f" LIKE {like}" if like else ""
+        return f"SHOW {expression.name}{target}{from_}{like}"
 
     def transaction_sql(self, expression: exp.Transaction) -> str:
         modes = expression.args.get("modes")
@@ -782,3 +801,9 @@ class PrestoGenerator(generator.Generator):
             self.func("ARRAY_AGG", expression.this),
             expression.args.get("separator"),
         )
+
+    def execute_sql(self, expression: exp.Execute) -> str:
+        self._warn_unsupported_arg(expression, "return_status")
+        using = self.expressions(expression, flat=True)
+        using = f" USING {using}" if using else ""
+        return f"EXECUTE {self.sql(expression, 'this')}{using}"

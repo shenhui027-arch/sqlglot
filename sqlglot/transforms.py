@@ -287,6 +287,38 @@ def remove_precision_parameterized_types(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def unnest_with_offset(
+    expression: exp.Unnest,
+    *,
+    require_alias: bool = False,
+    input_columns: tuple[str, str] | None = None,
+) -> exp.Subquery | None:
+    """Expose zero-based offsets from UNNEST WITH ORDINALITY."""
+    offset = expression.args.get("offset")
+    alias = expression.args.get("alias")
+    if (
+        expression.args.get("offset_base") == 0
+        and isinstance(offset, exp.Identifier)
+        and alias
+        and len(alias.columns) == 1
+        and len(expression.expressions) == 1
+        and not expression.args.get("explode_array")
+    ):
+        unnest: exp.Expr = exp.Unnest(expressions=expression.expressions, offset=True)
+        if input_columns:
+            unnest = unnest.as_("_u", table=input_columns, copy=False)
+        value_name, ordinality_name = input_columns or ("unnest", "ordinality")
+        value = exp.column(value_name).as_(alias.columns[0])
+        value.add_comments(alias.comments)
+        query = exp.select(value, (exp.column(ordinality_name) - 1).as_(offset)).from_(
+            unnest, copy=False
+        )
+        table_alias = alias.this or (alias.columns[0] if require_alias else None)
+        return query.subquery(table_alias, copy=False)
+
+    return None
+
+
 def unqualify_unnest(expression: exp.Expr) -> exp.Expr:
     """Remove references to unnest table aliases, added by the optimizer's qualify_columns step."""
     from sqlglot.optimizer.scope import find_all_in_scope
@@ -594,7 +626,9 @@ def explode_projection_to_unnest(
                     )
 
             if arrays:
-                end: exp.Condition = exp.Greatest(this=arrays[0], expressions=arrays[1:])
+                end: exp.Condition = exp.Greatest(
+                    this=arrays[0], expressions=arrays[1:], ignore_nulls=False
+                )
 
                 if index_offset != 1:
                     end = end - (1 - index_offset)
@@ -649,6 +683,34 @@ def add_recursive_cte_column_names(expression: exp.Expr) -> exp.Expr:
                     "columns",
                     [exp.to_identifier(s.alias_or_name or next_name()) for s in query.selects],
                 )
+
+    return expression
+
+
+def pushdown_alias_column_names(expression: exp.Expr) -> exp.Expr:
+    """
+    Pushes the column names of a CTE or subquery alias down to the projections of its query, e.g.
+
+        (SELECT 1 AS x) AS t(a) -> (SELECT 1 AS a) AS t
+    """
+    if isinstance(expression, (exp.CTE, exp.Subquery)) and expression.alias_column_names:
+        query = expression.this
+
+        if not isinstance(query, exp.Query):
+            return expression
+
+        if query.is_star:
+            raise UnsupportedError(
+                "Can't push down alias column names for star queries. Run the query through"
+                " the optimizer or use 'qualify' to expand the star projections first."
+            )
+
+        column_names = expression.alias_column_names
+        expression.args["alias"].set("columns", None)
+
+        for name, select in zip(column_names, query.selects):
+            # Inner aliases are shadowed by the alias column names
+            select.replace(exp.alias_(select.unalias(), name))
 
     return expression
 

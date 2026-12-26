@@ -6,6 +6,7 @@ import typing as t
 
 from sqlglot.errors import ParseError
 from sqlglot.helper import trait, ensure_list
+from sqlglot.expressions.datatypes import DType
 from sqlglot.expressions.core import (
     Aliases,
     Column,
@@ -493,10 +494,20 @@ class BitString(Expression, Condition):
 
 
 class HexString(Expression, Condition):
-    """Encoded hexadecimal data, binary by default or integer/character when flagged."""
+    """Hexadecimal literal representing bytes, bits, an integer, or characters."""
 
-    arg_types = {"this": True, "is_integer": False, "is_character": False}
+    arg_types = {"this": True, "is_integer": False, "is_character": False, "is_bit": False}
     is_primitive = True
+
+    @property
+    def literal_type(self) -> DType:
+        if self.args.get("is_character"):
+            return DType.VARCHAR
+        if self.args.get("is_integer"):
+            return DType.BIGINT
+        if self.args.get("is_bit"):
+            return DType.BIT
+        return DType.BINARY
 
 
 class ByteString(Expression, Condition):
@@ -873,14 +884,18 @@ class MatchRecognizeMeasure(Expression):
 
 class MatchRecognize(Expression):
     arg_types = {
+        "this": True,
         "partition_by": False,
         "order": False,
         "measures": False,
         "rows": False,
         "after": False,
         "pattern": False,
+        "subset": False,
         "define": False,
         "alias": False,
+        "sample": False,
+        "joins": False,
     }
 
 
@@ -1907,7 +1922,7 @@ class Pivot(Expression):
                 for ident in (e.expressions if isinstance(e, Tuple) else [e])
                 if isinstance(ident, Identifier)
             ]
-            # T-SQL emits the value column(s) ahead of the name column, everyone else emits them after it
+            # BigQuery and T-SQL emit the value columns before the name column.
             ordered = (
                 value_columns + name_columns
                 if self.args.get("value_columns_first")

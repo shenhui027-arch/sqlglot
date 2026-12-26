@@ -34,7 +34,9 @@ def _build_to_timestamp(args: list, dialect: Dialect) -> exp.StrToTime | exp.Ano
 
 
 class OracleParser(parser.Parser):
+    MATCH_RECOGNIZE_APPLIES_TO_JOINS = True
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
+    STRING_AGG_DEFAULT_SEPARATOR = ""
 
     WINDOW_BEFORE_PAREN_TOKENS = {TokenType.OVER, TokenType.KEEP}
     VALUES_FOLLOWED_BY_PAREN = False
@@ -47,11 +49,8 @@ class OracleParser(parser.Parser):
     }
     ALIAS_TOKENS = ID_VAR_TOKENS
 
-    # These clauses can't follow GROUP BY, so e.g. `GROUP BY sample` refers to a column
-    QUERY_MODIFIER_TOKENS = parser.Parser.QUERY_MODIFIER_TOKENS - {
-        TokenType.MATCH_RECOGNIZE,
-        TokenType.TABLE_SAMPLE,
-    }
+    # TABLESAMPLE can't follow GROUP BY, so e.g. `GROUP BY sample` refers to a column
+    QUERY_MODIFIER_TOKENS = parser.Parser.QUERY_MODIFIER_TOKENS - {TokenType.TABLE_SAMPLE}
 
     VERSION_PHRASES = {
         **parser.Parser.VERSION_PHRASES,
@@ -84,6 +83,8 @@ class OracleParser(parser.Parser):
         "NEXT": lambda self: self._parse_next_value_for(),
         "PRIOR": lambda self: self.expression(exp.Prior(this=self._parse_bitwise())),
         "SYSDATE": lambda self: self.expression(exp.CurrentTimestamp(sysdate=True)),
+        "UID": lambda self: self.expression(exp.CurrentUserId()),
+        "USER": lambda self: self.expression(exp.CurrentUser()),
         "DBMS_RANDOM": lambda self: self._parse_dbms_random(),
     }
 
@@ -169,6 +170,11 @@ class OracleParser(parser.Parser):
             ("CHECK", "OPTION"),
         ),
     }
+
+    def _match_recognize_binds_to_join(self, join: exp.Join) -> bool:
+        if join.args.get("on") or join.args.get("using"):
+            return False
+        return super()._match_recognize_binds_to_join(join)
 
     def _parse_physical_property(self) -> exp.PhysicalProperty:
         name = self._prev.text.upper()

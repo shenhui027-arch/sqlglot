@@ -17,7 +17,7 @@ from sqlglot.time import format_time
 from sqlglot.tokens import TokenType
 
 if t.TYPE_CHECKING:
-    from sqlglot._typing import E
+    from sqlglot._typing import E, Transform
     from sqlglot.dialects.dialect import DialectType
 
     G = t.TypeVar("G", bound="Generator")
@@ -68,13 +68,13 @@ AFTER_HAVING_MODIFIER_TRANSFORMS: dict[str, t.Any] = {
 }
 
 
-_DISPATCH_CACHE: dict[type[Generator], dict[type[exp.Expr], t.Callable[..., str]]] = {}
+_DISPATCH_CACHE: dict[type[Generator], dict[type[exp.Expr], Transform]] = {}
 
 
 def _build_dispatch(
     cls: type[Generator],
-) -> dict[type[exp.Expr], t.Callable[..., str]]:
-    dispatch: dict[type[exp.Expr], t.Callable[..., str]] = dict(cls.TRANSFORMS)
+) -> dict[type[exp.Expr], Transform]:
+    dispatch: dict[type[exp.Expr], Transform] = dict(cls.TRANSFORMS)
 
     for attr_name in dir(cls):
         if not attr_name.endswith("_sql") or attr_name.startswith("_"):
@@ -128,7 +128,7 @@ class Generator:
             Default: True
     """
 
-    TRANSFORMS: t.ClassVar[dict[type[exp.Expr], t.Callable[..., str]]] = {
+    TRANSFORMS: t.ClassVar[dict[type[exp.Expr], Transform]] = {
         **JSON_PATH_PART_TRANSFORMS,
         exp.Adjacent: lambda self, e: self.binary(e, "-|-"),
         exp.AllowedValuesProperty: lambda self, e: (
@@ -402,6 +402,9 @@ class Generator:
     # Whether the native integer division operator returns NULL for a zero divisor instead of raising
     SAFE_INT_DIVISION = False
 
+    # The infix integer division operator, e.g. DIV in MySQL. If unset, IntDiv is a truncated division
+    INT_DIV_OPERATOR: str | None = None
+
     # Whether to include the "SET" keyword in the "INSERT ... ON DUPLICATE KEY UPDATE" statement
     DUPLICATE_KEY_UPDATE_WITH_SET = True
 
@@ -534,6 +537,9 @@ class Generator:
     # Whether the JSON extraction operators expect a value of type JSON
     JSON_TYPE_REQUIRED_FOR_EXTRACTION = False
 
+    # Whether the .^ operator can select nested JSON objects
+    SUPPORTS_NESTED_JSON_SELECT = False
+
     # Whether bracketed keys like ["foo"] are supported in JSON paths
     JSON_PATH_BRACKETED_KEY_SUPPORTED = True
 
@@ -634,6 +640,9 @@ class Generator:
 
     # The function name of the exp.ArraySize expression
     ARRAY_SIZE_NAME: str = "ARRAY_LENGTH"
+
+    DAYOFWEEK_NAME = ""
+    DAYOFWEEK_ZERO_BASED = False
 
     # Override for sample variance; otherwise use the expression's function name.
     VARIANCE_NAME: str = ""
@@ -761,6 +770,7 @@ class Generator:
         exp.DataBlocksizeProperty: exp.Properties.Location.POST_NAME,
         exp.DatabaseProperty: exp.Properties.Location.POST_CREATE,
         exp.DataDeletionProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.DeferBindingProperty: exp.Properties.Location.UNSUPPORTED,
         exp.DefinerProperty: exp.Properties.Location.POST_CREATE,
         exp.DictRange: exp.Properties.Location.POST_SCHEMA,
         exp.DictProperty: exp.Properties.Location.POST_SCHEMA,
@@ -912,6 +922,9 @@ class Generator:
     RESPECT_IGNORE_NULLS_UNSUPPORTED_EXPRESSIONS: t.ClassVar[tuple[type[exp.Expr], ...]] = ()
 
     MOD_OPERATOR = "%"
+
+    # Unqualified operators that can be written without OPERATOR(...).
+    BARE_OPERATORS: t.ClassVar[set[str]] = set()
 
     # Infix operators that bind at least as tightly as %, so a Mod on their right side needs parentheses
     MOD_PAREN_PARENT_TYPES: t.ClassVar[tuple[type[exp.Expr], ...]] = (
@@ -1774,7 +1787,7 @@ class Generator:
             left_quote, right_quote = self.dialect.QUOTE_START, self.dialect.QUOTE_END
 
         if escape:
-            escape_pattern = re.compile(rf"{escape.name}(\d+)")
+            escape_pattern = re.compile(rf"{re.escape(escape.name)}(\d+)")
             escape_sql = f" UESCAPE {self.sql(escape)}" if self.SUPPORTS_UESCAPE else ""
         else:
             escape_pattern = ESCAPED_UNICODE_RE
@@ -2919,7 +2932,10 @@ class Generator:
             values = (
                 f"({values})"
                 if self.WRAP_DERIVED_VALUES
-                and (alias or isinstance(expression.parent, (exp.From, exp.Table)))
+                and (
+                    alias
+                    or isinstance(expression.parent, (exp.From, exp.Table, exp.MatchRecognize))
+                )
                 else values
             )
             values = self.query_modifiers(expression, values)
@@ -3523,9 +3539,11 @@ class Generator:
         after = self.seg(after) if after else ""
         pattern = self.sql(expression, "pattern")
         pattern = self.seg(f"PATTERN ({pattern})") if pattern else ""
+        subset = self.expressions(expression, key="subset")
+        subset = self.seg(f"SUBSET{self.seg(subset)}") if subset else ""
         definition_sqls = [
             f"{self.sql(definition, 'alias')} AS {self.sql(definition, 'this')}"
-            for definition in expression.args.get("define", [])
+            for definition in expression.args.get("define") or []
         ]
         definitions = self.expressions(sqls=definition_sqls)
         define = self.seg(f"DEFINE{self.seg(definitions)}") if definitions else ""
@@ -3537,12 +3555,18 @@ class Generator:
                 rows,
                 after,
                 pattern,
+                subset,
                 define,
             )
-        )
+        ).lstrip()
         alias = self.sql(expression, "alias")
         alias = f" {alias}" if alias else ""
-        return f"{self.seg('MATCH_RECOGNIZE')} {self.wrap(body)}{alias}"
+        sample = self.sql(expression, "sample")
+        joins = self.indent(
+            self.expressions(expression, key="joins", sep="", flat=True), skip_first=True
+        )
+        source = self.sql(expression, "this")
+        return f"{source}{self.seg('MATCH_RECOGNIZE')} {self.wrap(body)}{alias}{sample}{joins}"
 
     def query_modifiers(self, expression: exp.Expr, *sqls: str) -> str:
         limit = expression.args.get("limit")
@@ -3562,7 +3586,6 @@ class Generator:
         return csv(
             *sqls,
             *[self.sql(join) for join in expression.args.get("joins") or []],
-            self.sql(expression, "match"),
             *[self.sql(lateral) for lateral in expression.args.get("laterals") or []],
             self.sql(expression, "prewhere"),
             self.sql(expression, "where"),
@@ -3889,8 +3912,8 @@ class Generator:
         return apply_index_offset(
             expression.this,
             expression.expressions,
-            (index_offset or self.dialect.INDEX_OFFSET) - expression.args.get("offset", 0),
-            dialect=self.dialect,
+            (index_offset or self.dialect.INDEX_OFFSET) - expression.index_offset,
+            positional=expression.args.get("offset") is not None,
         )
 
     def bracket_sql(self, expression: exp.Bracket) -> str:
@@ -3955,6 +3978,19 @@ class Generator:
         order = f" OVER ({self.order_sql(order, flat=True)})" if order else ""
         return f"NEXT VALUE FOR {self.sql(expression, 'this')}{order}"
 
+    def dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        if bool(expression.args.get("zero_based")) == self.DAYOFWEEK_ZERO_BASED:
+            return self._native_dayofweek_sql(expression)
+
+        adjusted = expression + 1 if self.DAYOFWEEK_ZERO_BASED else expression - 1
+        adjusted.this.set("zero_based", self.DAYOFWEEK_ZERO_BASED)
+        # The outer DayOfWeek already emits the function's comments.
+        adjusted.this.pop_comments()
+        return self.sql(exp.paren(adjusted, copy=False))
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func(self.DAYOFWEEK_NAME or self.function_name(expression), expression.this)
+
     def extract_date_part(self, part: exp.Expr) -> exp.Expr:
         mapping = self.dialect.EXTRACT_DATE_PART_MAPPING
         if self.NORMALIZE_EXTRACT_DATE_PARTS and part.name.upper() not in mapping:
@@ -3972,7 +4008,8 @@ class Generator:
         elif isinstance(this, exp.WeekStart):
             this_sql = self.weekstart_name(this)
         else:
-            this_sql = this.name
+            name = this.name
+            this_sql = name if exp.SAFE_IDENTIFIER_RE.fullmatch(name) else self.sql(this)
         expression_sql = self.sql(expression, "expression")
 
         return f"EXTRACT({this_sql} FROM {expression_sql})"
@@ -3988,6 +4025,13 @@ class Generator:
             func_name = "TRIM"
 
         return self.func(func_name, expression.this, expression.expression)
+
+    def _with_inferred_type(self, expression: E) -> E:
+        if expression.type is None or expression.is_type(exp.DType.UNKNOWN):
+            from sqlglot.optimizer.annotate_types import annotate_types
+
+            annotate_types(expression, dialect=self.dialect, overwrite_types=False)
+        return expression
 
     def convert_concat_args(self, expression: exp.Func) -> list[exp.Expr]:
         args = expression.expressions
@@ -4006,12 +4050,7 @@ class Generator:
         if not concat_coalesce and expression.args.get("coalesce"):
 
             def _wrap_with_coalesce(e: exp.Expr) -> exp.Expr:
-                if not e.type:
-                    import sqlglot.optimizer.annotate_types
-
-                    e = sqlglot.optimizer.annotate_types.annotate_types(e, dialect=self.dialect)
-
-                if e.is_string or e.is_type(exp.DType.ARRAY):
+                if e.is_string or self._with_inferred_type(e).is_type(exp.DType.ARRAY):
                     return e
 
                 return exp.func("coalesce", e, exp.Literal.string(""))
@@ -4601,6 +4640,9 @@ class Generator:
         if comment:
             return f"ALTER COLUMN{exists} {this} COMMENT {comment}"
 
+        if expression.args.get("unset_comment"):
+            return f"ALTER COLUMN{exists} {this} UNSET COMMENT"
+
         visible = expression.args.get("visible")
         if visible:
             return f"ALTER COLUMN{exists} {this} SET {visible}"
@@ -4608,7 +4650,7 @@ class Generator:
         allow_null = expression.args.get("allow_null")
         drop = expression.args.get("drop")
 
-        if not drop and not allow_null:
+        if not drop and allow_null is None:
             self.unsupported("Unsupported ALTER COLUMN syntax")
 
         if allow_null is not None:
@@ -4824,10 +4866,30 @@ class Generator:
         return f"{this_sql} HAVING {kind} {expression_sql}"
 
     def intdiv_sql(self, expression: exp.IntDiv) -> str:
-        return self._truncated_div_sql(expression.this, expression.expression)
+        if not self.INT_DIV_OPERATOR:
+            return self._truncated_div_sql(expression.this, expression.expression)
+
+        # Integer division binds like %, so those operators chain on its left without parentheses
+        node: exp.Expr = expression
+        while isinstance(node, exp.IntDiv):
+            this = node.this
+            if not isinstance(this, self.MOD_PAREN_PARENT_TYPES):
+                node.set("this", exp._wrap(this, exp.Binary))
+            node.set("expression", exp._wrap(node.expression, exp.Binary))
+            node = this
+
+        sql = self.binary(expression, self.INT_DIV_OPERATOR)
+
+        parent = expression.parent
+        if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
+            isinstance(parent, self.MOD_PAREN_PARENT_TYPES) and parent.expression is expression
+        ):
+            return f"({sql})"
+
+        return sql
 
     def _truncated_div_sql(self, this: exp.Expr, divisor: exp.Expr) -> str:
-        div: exp.Expr = exp.Div(this=this, expression=divisor)
+        div: exp.Expr = this / divisor
         if self.CAST_TO_INT_ROUNDS:
             div = exp.Trunc(this=div)
 
@@ -4880,6 +4942,11 @@ class Generator:
 
     def dot_sql(self, expression: exp.Dot) -> str:
         return f"{self.sql(expression, 'this')}.{self.sql(expression, 'expression')}"
+
+    def nestedjsonselect_sql(self, expression: exp.NestedJSONSelect) -> str:
+        if not self.SUPPORTS_NESTED_JSON_SELECT and self.dialect != "":
+            self.unsupported("Selecting nested JSON objects with .^ is not supported")
+        return f"{self.sql(expression, 'this')}.^{self.sql(expression, 'expression')}"
 
     def eq_sql(self, expression: exp.EQ) -> str:
         return self.binary(expression, "=")
@@ -5070,7 +5137,9 @@ class Generator:
             ):
                 op_func = node.args.get("operator")
                 if op_func:
-                    op = f"OPERATOR({self.sql(op_func)})"
+                    op = self.sql(op_func)
+                    if op not in self.BARE_OPERATORS:
+                        op = f"OPERATOR({op})"
                 elif is_is:
                     op = "IS NOT" if node.args.get("negate") else "IS"
 
@@ -5088,6 +5157,83 @@ class Generator:
             return f"{expression.sql_name()}({self.sql(expression, 'this')} TO {to_clause})"
 
         return self.function_fallback_sql(expression)
+
+    def greatest_sql(self, expression: exp.Greatest) -> str:
+        return self._extremum_sql(expression)
+
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._extremum_sql(expression)
+
+    def _extremum_sql(self, expression: exp.Greatest | exp.Least) -> str:
+        source = expression.args.get("ignore_nulls")
+        target = self.dialect.LEAST_GREATEST_IGNORES_NULLS
+        if source is None or target is None or source == target or not expression.expressions:
+            return self.function_fallback_sql(expression)
+
+        return self._rewrite_extremum_sql(expression, self.function_name(expression), source)
+
+    def _rewrite_extremum_sql(
+        self, expression: exp.Greatest | exp.Least, name: str, ignore_nulls: bool
+    ) -> str:
+        args = [expression.this, *expression.expressions]
+        # COALESCE rotation repeats every argument, while the CASE guard only repeats nullable
+        # ones. Constants and volatile calls with constant arguments (e.g. RAND()) are never NULL.
+        repeated = (
+            args
+            if ignore_nulls
+            else [
+                arg
+                for arg in args
+                if not (arg.is_number or arg.is_string)
+                and not (
+                    isinstance(arg, exp.NONDETERMINISTIC_FUNCTIONS)
+                    and all(e.is_number or e.is_string for e in arg.iter_expressions())
+                )
+            ]
+        )
+        for arg in repeated:
+            for node in arg.walk():
+                if isinstance(node, exp.NONDETERMINISTIC_FUNCTIONS) or (
+                    isinstance(node, exp.Placeholder) and not node.this
+                ):
+                    self.unsupported(
+                        f"Cannot preserve {name} NULL behavior with potentially volatile "
+                        "arguments or positional parameters"
+                    )
+                    return self.func(name, *args)
+
+        if ignore_nulls:
+            # Each non-NULL argument survives as the first value of one COALESCE.
+            arg_sqls = [self.sql(arg) for arg in args]
+            return self.func(
+                name,
+                *(
+                    self._extremum_coalesce_sql(arg_sqls[i:] + arg_sqls[:i])
+                    for i in range(len(arg_sqls))
+                ),
+            )
+
+        if not repeated:
+            return self.func(name, *args)
+
+        case = exp.case().when(
+            exp.or_(*(arg.is_(exp.null()) for arg in repeated), copy=False),
+            exp.null(),
+            copy=False,
+        )
+        case.set("default", self.func(name, *args))
+        return self.sql(case)
+
+    def _extremum_coalesce_sql(self, args: list[str]) -> str:
+        return self.func("COALESCE", *args)
+
+    def monthsbetween_sql(self, expression: exp.MonthsBetween) -> str:
+        return self.func(
+            self.function_name(expression),
+            expression.this,
+            expression.expression,
+            expression.args.get("roundoff"),
+        )
 
     def function_fallback_sql(self, expression: exp.Func) -> str:
         args = []
@@ -5592,36 +5738,40 @@ class Generator:
         if isinstance(expression.args["query_table"], exp.Table):
             query_table = f"TABLE {query_table}"
 
-        return self.func(
+        sql = self.func(
             "VECTOR_SEARCH",
             this_sql,
             expression.args.get("column_to_search"),
             query_table,
             expression.args.get("query_column_to_search"),
+            expression.args.get("lexical_search_columns"),
+            expression.args.get("lexical_search_query_value"),
             expression.args.get("top_k"),
             expression.args.get("distance_type"),
+            expression.args.get("max_distance"),
             expression.args.get("options"),
         )
+
+        alias = self.sql(expression, "alias")
+        return f"{sql} AS {alias}" if alias else sql
 
     def forin_sql(self, expression: exp.ForIn) -> str:
         this = self.sql(expression, "this")
         expression_sql = self.sql(expression, "expression")
         return f"FOR {this} DO {expression_sql}"
 
-    @unsupported_args("partition_start", "partition_end", "force", "mode")
     def refresh_sql(self, expression: exp.Refresh) -> str:
         this = self.sql(expression, "this")
         kind = "" if isinstance(expression.this, exp.Literal) else f"{expression.text('kind')} "
-        return f"REFRESH {kind}{this}"
+        return f"REFRESH {kind}{this}{self.refresh_options(expression)}"
+
+    @unsupported_args("partition_start", "partition_end", "force", "mode", "method", "partitions")
+    def refresh_options(self, expression: exp.Refresh) -> str:
+        return ""
 
     def toarray_sql(self, expression: exp.ToArray) -> str:
         arg = expression.this
-        if not arg.type:
-            import sqlglot.optimizer.annotate_types
-
-            arg = sqlglot.optimizer.annotate_types.annotate_types(arg, dialect=self.dialect)
-
-        if arg.is_type(exp.DType.ARRAY):
+        if self._with_inferred_type(arg).is_type(exp.DType.ARRAY):
             return self.sql(arg)
 
         cond_for_null = arg.is_(exp.null())
@@ -6737,19 +6887,20 @@ class Generator:
         facts = self.seg(f"FACTS {facts}") if facts else ""
         where = self.sql(expression, "where")
         where = self.seg(f"WHERE {where}") if where else ""
-        body = self.indent(this + metrics + dimensions + facts + where, skip_first=True)
+
+        if expression.args.get("dimensions_first"):
+            clauses = dimensions + metrics + facts
+        else:
+            clauses = metrics + facts + dimensions
+
+        body = self.indent(this + clauses + where, skip_first=True)
         return f"SEMANTIC_VIEW({body}{self.seg(')', sep='')}"
 
     def getextract_sql(self, expression: exp.GetExtract) -> str:
         this = expression.this
         expr = expression.expression
 
-        if not this.type or not expression.type:
-            import sqlglot.optimizer.annotate_types
-
-            this = sqlglot.optimizer.annotate_types.annotate_types(this, dialect=self.dialect)
-
-        if this.is_type(*(exp.DType.ARRAY, exp.DType.MAP)):
+        if self._with_inferred_type(this).is_type(exp.DType.ARRAY, exp.DType.MAP):
             return self.sql(exp.Bracket(this=this, expressions=[expr]))
 
         return self.sql(exp.JSONExtract(this=this, expression=self.dialect.to_json_path(expr)))

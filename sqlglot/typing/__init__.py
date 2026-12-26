@@ -1,15 +1,176 @@
 from __future__ import annotations
 
 import typing as t
+from decimal import Decimal
 
 from sqlglot import exp
-from sqlglot.helper import subclasses
+from sqlglot.helper import seq_get, subclasses
 from builtins import type as Type
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 ExprMetadataType = dict[Type[exp.Expr], dict[str, t.Any]]
+
+
+def annotate_signed_integer_literal(
+    self: TypeAnnotator,
+    expression: exp.Literal | exp.Neg,
+    *,
+    negated_operand: exp.Expr | None = None,
+) -> exp.Expr:
+    # Fold nested negations before checking the dialect's bounds. For example,
+    # -9223372036854775808 fits in BIGINT and 9223372036854775808 exceeds its maximum.
+    operand: exp.Expr = expression if negated_operand is None else negated_operand
+    negated = negated_operand is not None
+    while isinstance(operand, exp.Neg):
+        negated = not negated
+        operand = operand.this.unnest()
+    if isinstance(operand, exp.Literal) and not operand.is_string:
+        text = operand.this
+        digits = text[1:] if text.startswith(("+", "-")) else text
+        if digits.isdecimal():
+            value = t.cast("int | Decimal", operand.to_py())
+            if negated:
+                # Decimal's unary minus can round very long integers across a type boundary.
+                value = value.copy_negate() if isinstance(value, Decimal) else -value
+            expression.meta["nonnull"] = True
+            return self._set_type(expression, self.dialect.integer_type_for_value(value))
+
+    if isinstance(expression, exp.Literal):
+        return self._annotate_literal(expression)
+    return self._annotate_unary(expression)
+
+
+def annotate_negated_literal(
+    self: TypeAnnotator, expression: exp.Neg, *promote_to_bigint: exp.DType
+) -> exp.Expr:
+    if isinstance(expression.this, exp.Literal):
+        return annotate_signed_integer_literal(self, expression)
+    self._annotate_unary(expression)
+    if promote_to_bigint and expression.is_type(*promote_to_bigint):
+        return self._set_type(expression, exp.DType.BIGINT)
+    return expression
+
+
+def element_type(
+    expression: exp.Expr, dtype: exp.DType = exp.DType.ARRAY, index: int = 0
+) -> exp.DataType | exp.DType:
+    if expression.is_type(dtype) and expression.type:
+        return seq_get(expression.type.expressions, index) or exp.DType.UNKNOWN
+    return exp.DType.UNKNOWN
+
+
+def _array_type(element: exp.DataType | exp.DType | None) -> exp.DataType:
+    return exp.DataType(
+        this=exp.DType.ARRAY,
+        expressions=[exp.DataType.build(element or exp.DType.UNKNOWN, copy=True)],
+        nested=True,
+    )
+
+
+def annotate_array_of(
+    self: TypeAnnotator, expression: exp.Expr, element: exp.DataType | exp.DType | None
+) -> exp.Expr:
+    """Annotates an expression whose result is always an array."""
+    return self._set_type(expression, _array_type(element))
+
+
+def annotate_array_transform(
+    self: TypeAnnotator, expression: exp.Expr, lambda_arg: str = "expression"
+) -> exp.Expr:
+    """Annotates an array of the values a lambda argument returns, e.g. for TRANSFORM."""
+    func = expression.args.get(lambda_arg)
+    return annotate_array_of(
+        self, expression, func.this.type if isinstance(func, exp.Lambda) else None
+    )
+
+
+def coerce_element_types(
+    self: TypeAnnotator,
+    type1: exp.DataType | exp.DType,
+    type2: exp.DataType | exp.DType,
+) -> exp.DataType | exp.DType:
+    """
+    Returns the common type of two array elements, or UNKNOWN when it isn't certain, such as
+    for parameterized types that differ or scalar types neither of which coerces into the other.
+    """
+    type1 = exp.DataType.build(type1)
+    type2 = exp.DataType.build(type2)
+    if type1 == type2 or type2.this == exp.DType.NULL:
+        return type1
+    if type1.this == exp.DType.NULL:
+        return type2
+    if type1.is_type(exp.DType.ARRAY) and type2.is_type(exp.DType.ARRAY):
+        return _array_type(
+            coerce_element_types(
+                self,
+                seq_get(type1.expressions, 0) or exp.DType.UNKNOWN,
+                seq_get(type2.expressions, 0) or exp.DType.UNKNOWN,
+            )
+        )
+    if type1.expressions or type2.expressions:
+        return exp.DType.UNKNOWN
+    if type2.this in self.coerces_to.get(type1.this, ()):
+        return type2
+    if type1.this in self.coerces_to.get(type2.this, ()):
+        return type1
+    return exp.DType.UNKNOWN
+
+
+def _common_element_type(
+    self: TypeAnnotator, types: t.Iterable[exp.DataType | exp.DType | None]
+) -> exp.DataType | exp.DType | None:
+    common: exp.DataType | exp.DType | None = None
+    for dtype in types:
+        dtype = dtype or exp.DType.UNKNOWN
+        common = dtype if common is None else coerce_element_types(self, common, dtype)
+    return common
+
+
+def annotate_array_args(
+    self: TypeAnnotator, expression: exp.Expr, args: t.Iterable[exp.Expr]
+) -> exp.Expr:
+    """Annotates an expression as an ARRAY of the common element type of its array args."""
+    return annotate_array_of(
+        self, expression, _common_element_type(self, (element_type(arg) for arg in args))
+    )
+
+
+def _annotate_array_with_value(
+    self: TypeAnnotator, expression: exp.ArrayAppend | exp.ArrayPrepend | exp.ArrayRemove
+) -> exp.Expr:
+    # Engines coerce the elements and the added or removed value to a common type
+    element = coerce_element_types(
+        self, element_type(expression.this), expression.expression.type or exp.DType.UNKNOWN
+    )
+    return annotate_array_of(self, expression, element)
+
+
+def _annotate_array(self: TypeAnnotator, expression: exp.Array) -> exp.Expr:
+    elements = expression.expressions
+    if len(elements) > 1 and all(e.is_type(exp.DType.ARRAY) for e in elements):
+        # Nested arrays coerce their elements to a common type
+        return annotate_array_of(
+            self, expression, _common_element_type(self, (e.type for e in elements))
+        )
+    return self._annotate_by_args(expression, "expressions", array=True)
+
+
+def _annotate_flatten(self: TypeAnnotator, expression: exp.Flatten) -> exp.Expr:
+    inner = element_type(expression.this)
+    element = (
+        seq_get(inner.expressions, 0)
+        if isinstance(inner, exp.DataType) and inner.is_type(exp.DType.ARRAY)
+        else None
+    )
+    return annotate_array_of(self, expression, element)
+
+
+def annotate_binary_concat(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
+    # Binary concatenation requires all operands to be binary, so one known operand suffices.
+    binary = any(arg.is_type(*exp.DataType.BINARY_TYPES) for arg in expression.iter_expressions())
+    return self._set_type(expression, exp.DType.BINARY if binary else exp.DType.VARCHAR)
 
 
 def annotate_by_numeric_arg(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
@@ -273,6 +434,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.ConcatWs,
             exp.Chr,
             exp.CurrentCatalog,
+            exp.CurrentPath,
             exp.CurrentRole,
             exp.CurrentSchema,
             exp.CurrentVersion,
@@ -387,8 +549,28 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.VarMap,
         }
     },
-    exp.Array: {"annotator": lambda self, e: self._annotate_by_args(e, "expressions", array=True)},
+    exp.Array: {"annotator": _annotate_array},
     exp.ArrayAgg: {"annotator": lambda self, e: self._annotate_by_args(e, "this", array=True)},
+    exp.ArrayAppend: {"annotator": _annotate_array_with_value},
+    exp.ArrayDistinct: {
+        "annotator": lambda self, e: annotate_array_of(self, e, element_type(e.this))
+    },
+    exp.ArrayPrepend: {"annotator": _annotate_array_with_value},
+    exp.ArrayRemove: {"annotator": _annotate_array_with_value},
+    exp.ArrayUnion: {
+        "annotator": lambda self, e: annotate_array_args(self, e, (e.this, e.expression))
+    },
+    exp.ArrayUniqueAgg: {"annotator": lambda self, e: annotate_array_of(self, e, e.this.type)},
+    exp.Flatten: {"annotator": _annotate_flatten},
+    exp.MapKeys: {
+        "annotator": lambda self, e: annotate_array_of(self, e, element_type(e.this, exp.DType.MAP))
+    },
+    exp.MapValues: {
+        "annotator": lambda self, e: annotate_array_of(
+            self, e, element_type(e.this, exp.DType.MAP, 1)
+        )
+    },
+    exp.ZipWith: {"annotator": lambda self, e: annotate_array_transform(self, e, "function")},
     exp.Bracket: {"annotator": lambda self, e: self._annotate_bracket(e)},
     exp.Case: {
         "annotator": lambda self, e: self._annotate_by_args(
@@ -411,14 +593,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
     exp.Dot: {"annotator": lambda self, e: self._annotate_dot(e)},
     exp.Explode: {"annotator": lambda self, e: self._annotate_explode(e)},
     exp.Extract: {"annotator": lambda self, e: self._annotate_extract(e)},
-    exp.HexString: {
-        "annotator": lambda self, e: self._set_type(
-            e,
-            exp.DType.VARCHAR
-            if e.args.get("is_character")
-            else (exp.DType.BIGINT if e.args.get("is_integer") else exp.DType.BINARY),
-        )
-    },
+    exp.HexString: {"annotator": lambda self, e: self._set_type(e, e.literal_type)},
     exp.GenerateSeries: {
         "annotator": lambda self, e: self._annotate_by_args(e, "start", "end", "step", array=True)
     },

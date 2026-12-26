@@ -1,4 +1,4 @@
-from sqlglot import ErrorLevel, exp, ParseError, parse_one, transpile
+from sqlglot import ErrorLevel, exp, ParseError, UnsupportedError, parse_one, transpile
 from sqlglot.optimizer.annotate_types import annotate_types, TypeAnnotator
 from sqlglot.schema import MappingSchema
 from tests.dialects.test_dialect import Validator
@@ -6,6 +6,31 @@ from tests.dialects.test_dialect import Validator
 
 class TestRedshift(Validator):
     dialect = "redshift"
+
+    def test_listagg_default_separator(self):
+        ordered = "LISTAGG(x) WITHIN GROUP (ORDER BY x)"
+        self.validate_all(
+            "LISTAGG(x, '') WITHIN GROUP (ORDER BY x)",
+            read=dict.fromkeys(("exasol", "oracle", "redshift", "trino"), ordered),
+        )
+        fallback = (
+            "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(x IS NULL, x AS sort_key, x AS value)))).value, ARRAY()), '')"
+        )
+        self.validate_all(
+            ordered, write={"spark, version=3.5": fallback, "databricks, version=16.3": fallback}
+        )
+        self.validate_all(
+            "LISTAGG(x)",
+            write={"spark, version=3.5": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), '')"},
+        )
+        self.validate_identity("LISTAGG(DISTINCT x, '|') WITHIN GROUP (ORDER BY x)")
+
+    def test_listagg_comments(self):
+        self.validate_identity(
+            "SELECT LISTAGG(x, '|') /* values */ WITHIN GROUP (ORDER BY x) /* sorted */ AS xs FROM t",
+            "SELECT LISTAGG(x, '|') WITHIN GROUP (ORDER BY x) AS xs /* values */ /* sorted */ FROM t",
+        )
 
     def test_star_except(self):
         expression = parse_one("SELECT * EXCEPT (a) FROM t", read="bigquery")
@@ -16,6 +41,12 @@ class TestRedshift(Validator):
                     expression.sql(self.dialect, unsupported_level=unsupported_level),
                     "SELECT * EXCLUDE (a) FROM t",
                 )
+
+    def test_struct(self):
+        with self.assertRaises(UnsupportedError):
+            parse_one("SELECT STRUCT(1, 2)", read="bigquery").sql(
+                self.dialect, unsupported_level=ErrorLevel.RAISE
+            )
 
     def test_sha2_type(self):
         for bits, expected in (
@@ -75,6 +106,7 @@ class TestRedshift(Validator):
                 )
 
     def test_redshift(self):
+        self.validate_identity("SELECT 0 BETWEEN -60 AND +120")
         self.validate_identity("SELECT COSH(1.5)")
         self.validate_identity(
             "ROUND(CAST(a AS DOUBLE PRECISION) / CAST(b AS DOUBLE PRECISION), 2)"
@@ -119,7 +151,7 @@ class TestRedshift(Validator):
                 # GROUP_CONCAT, LISTAGG and STRING_AGG are aliases in DuckDB
                 "duckdb": "LISTAGG(sellerid, ', ')",
                 "redshift": "LISTAGG(sellerid, ', ')",
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(sellerid), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(sellerid), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(sellerid, ', ')",
                 "spark": "LISTAGG(sellerid, ', ')",
                 "databricks": "LISTAGG(sellerid, ', ')",

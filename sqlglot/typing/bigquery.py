@@ -3,7 +3,12 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA, TIMESTAMP_EXPRESSIONS, annotate_int_as_double
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    TIMESTAMP_EXPRESSIONS,
+    annotate_binary_concat,
+    annotate_int_as_double,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -104,7 +109,11 @@ def _annotate_by_args_with_coerce(self: TypeAnnotator, expression: exp.Expr) -> 
     | FLOAT64    | FLOAT64    | FLOAT64    | FLOAT64     | FLOAT64 |
     +------------+------------+------------+-------------+---------+
     """
-    self._set_type(expression, self._maybe_coerce(expression.this.type, expression.expression.type))
+    other = expression.expression
+    self._set_type(
+        expression,
+        self._maybe_coerce(expression.this.type, other.type) if other else exp.DType.UNKNOWN,
+    )
     return expression
 
 
@@ -346,6 +355,7 @@ EXPRESSION_METADATA = {
             exp.Csch,
             exp.EuclideanDistance,
             exp.Float64,
+            exp.IeeeDivide,
             exp.LaxFloat64,
             exp.Sec,
             exp.Sech,
@@ -357,6 +367,7 @@ EXPRESSION_METADATA = {
         expr_type: {"returns": exp.DType.GEOGRAPHY}
         for expr_type in {
             exp.StGeogPoint,
+            exp.StGeogFromGeoJson,
         }
     },
     **{
@@ -424,8 +435,23 @@ EXPRESSION_METADATA = {
     exp.ApproxTopK: {"annotator": lambda self, e: _annotate_by_args_approx_top(self, e)},
     exp.ApproxTopSum: {"annotator": lambda self, e: _annotate_by_args_approx_top(self, e)},
     exp.Array: {"annotator": _annotate_array},
+    exp.Bracket: {
+        "annotator": lambda self, e: (
+            self._set_type(e, e.this.type)
+            if e.this.is_type(exp.DType.JSON)
+            else self._annotate_bracket(e)
+        )
+    },
     exp.Concat: {"annotator": _annotate_concat},
+    exp.DPipe: {"annotator": annotate_binary_concat},
     exp.DateFromUnixDate: {"returns": exp.DType.DATE},
+    exp.Dot: {
+        "annotator": lambda self, e: (
+            self._set_type(e, e.this.type)
+            if e.this.is_type(exp.DType.JSON) and isinstance(e.expression, exp.Identifier)
+            else self._annotate_dot(e)
+        )
+    },
     exp.GenerateTimestampArray: {
         "annotator": lambda self, e: self._set_type(
             e, exp.DataType.from_str("ARRAY<TIMESTAMP>", dialect="bigquery")

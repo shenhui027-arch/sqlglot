@@ -8,6 +8,13 @@ from sqlglot.optimizer.scope import find_all_in_scope, find_in_scope, walk_in_sc
 WINDOW_HAS_AGGREGATE = "window_has_aggregate"
 
 
+def is_table_pseudocolumn(column: exp.Column, names: set[str]) -> bool:
+    if not names or not isinstance(identifier := column.this, exp.Identifier):
+        return False
+
+    return (identifier.name if identifier.quoted else identifier.name.upper()) in names
+
+
 def is_implicit_group_by_all(select: exp.Select) -> bool:
     """Bare GROUP BY ALL infers its keys from the SELECT list, unlike ALL as a
     grouping-sets modifier (e.g. GROUP BY ALL CUBE (...) or GROUP BY ALL a, b)."""
@@ -21,6 +28,20 @@ def is_implicit_group_by_all(select: exp.Select) -> bool:
         or group.args.get("rollup")
         or group.args.get("grouping_sets")
     )
+
+
+def is_auto_grouping_element(key: exp.Expr) -> bool:
+    return isinstance(key, exp.Var) and key.name.upper() == "AUTO"
+
+
+def has_implicit_grouping(select: exp.Select) -> bool:
+    """Bare GROUP BY ALL and Trino's AUTO grouping element infer keys from the SELECT list."""
+    group = select.args.get("group")
+    if not group:
+        return False
+    if group.expressions:
+        return any(is_auto_grouping_element(key) for key in group.expressions)
+    return is_implicit_group_by_all(select)
 
 
 def projection_has_aggregate(

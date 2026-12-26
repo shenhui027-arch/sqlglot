@@ -6,6 +6,7 @@ from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
     Dialect,
     binary_from_function,
+    build_dayofweek_zero_based,
     build_default_decimal_type,
     build_formatted_time,
     build_like,
@@ -59,15 +60,6 @@ def _build_to_number(args: list, safe: bool = False) -> exp.ToNumber:
         precision=precision,
         scale=scale,
         safe=safe,
-    )
-
-
-def _build_date_from_parts(args: list) -> exp.DateFromParts:
-    return exp.DateFromParts(
-        year=seq_get(args, 0),
-        month=seq_get(args, 1),
-        day=seq_get(args, 2),
-        allow_overflow=True,
     )
 
 
@@ -174,7 +166,11 @@ def _build_if_from_div0null(args: list) -> exp.If:
     cond = exp.EQ(this=rhs, expression=exp.Literal.number(0)).or_(
         exp.Is(this=rhs, expression=exp.null())
     )
-    true = exp.Literal.number(0)
+    true = exp.If(
+        this=exp.Is(this=exp.maybe_copy(lhs), expression=exp.null()),
+        true=exp.null(),
+        false=exp.Literal.number(0),
+    )
     false = exp.Div(this=lhs, expression=rhs)
     return exp.If(this=cond, true=true, false=false)
 
@@ -352,6 +348,7 @@ class SnowflakeParser(parser.Parser):
     IDENTIFY_PIVOT_STRINGS = True
     TYPED_LAMBDA_ARGS = True
     DEFAULT_SAMPLING_METHOD = "BERNOULLI"
+    STRING_AGG_DEFAULT_SEPARATOR = ""
     COLON_IS_VARIANT_EXTRACT = True
     JSON_EXTRACT_REQUIRES_JSON_EXPRESSION = True
     SUPPORTS_NTH_VALUE_FROM_MODIFIER = True
@@ -533,8 +530,8 @@ class SnowflakeParser(parser.Parser):
         ),
         "COUNT_IF": lambda args: exp.CountIf(this=seq_get(args, 0), zero_on_all_null=True),
         "DATE": _build_datetime("DATE", exp.DType.DATE),
-        "DATEFROMPARTS": _build_date_from_parts,
-        "DATE_FROM_PARTS": _build_date_from_parts,
+        "DATEFROMPARTS": parser.build_date_from_parts,
+        "DATE_FROM_PARTS": parser.build_date_from_parts,
         "DATE_TRUNC": _date_trunc_to_time,
         "DATEADD": lambda args: exp.DateAdd(
             this=seq_get(args, 2),
@@ -548,6 +545,8 @@ class SnowflakeParser(parser.Parser):
             date_part_boundary=True,
         ),
         "DAYNAME": lambda args: exp.Dayname(this=seq_get(args, 0), abbreviated=True),
+        # With the default WEEK_START = 0, Sunday is zero.
+        "DAYOFWEEK": build_dayofweek_zero_based,
         "DAYOFWEEKISO": exp.DayOfWeekIso.from_arg_list,
         "DIV0": _build_if_from_div0,
         "DIV0NULL": _build_if_from_div0null,
@@ -581,6 +580,8 @@ class SnowflakeParser(parser.Parser):
             case_insensitive=True,
             integer_scale=True,
         ),
+        "MAX_BY": parser.build_arg_max_or_min_with_nulls(exp.ArgMax),
+        "MIN_BY": parser.build_arg_max_or_min_with_nulls(exp.ArgMin),
         "MD5_HEX": exp.MD5.from_arg_list,
         "MD5_BINARY": exp.MD5Digest.from_arg_list,
         "MD5_NUMBER_LOWER64": exp.MD5NumberLower64.from_arg_list,
@@ -774,9 +775,14 @@ class SnowflakeParser(parser.Parser):
 
     TIMESTAMPS = parser.Parser.TIMESTAMPS - {TokenType.TIME}
 
+    ALTER_ALTER_PARSERS: t.ClassVar = {}
+
     ALTER_PARSERS = {
         **parser.Parser.ALTER_PARSERS,
-        "MODIFY": lambda self: self._parse_alter_table_alter(),
+        "ALTER": lambda self: self._parse_wrapped_csv(self._parse_alter_table_alter, optional=True),
+        "MODIFY": lambda self: self._parse_wrapped_csv(
+            self._parse_alter_table_alter, optional=True
+        ),
         "SESSION": lambda self: self._parse_alter_session(),
         "UNSET": lambda self: self.expression(
             exp.Set(
@@ -867,6 +873,11 @@ class SnowflakeParser(parser.Parser):
         "OBJECTS": _show_parser("OBJECTS"),
         "TABLES": _show_parser("TABLES"),
         "VIEWS": _show_parser("VIEWS"),
+        "SEMANTIC VIEWS": _show_parser("SEMANTIC VIEWS"),
+        "SEMANTIC DIMENSIONS": _show_parser("SEMANTIC DIMENSIONS"),
+        "SEMANTIC METRICS": _show_parser("SEMANTIC METRICS"),
+        "SEMANTIC FACTS": _show_parser("SEMANTIC FACTS"),
+        "INDEXES": _show_parser("INDEXES"),
         "PRIMARY KEYS": _show_parser("PRIMARY KEYS"),
         "IMPORTED KEYS": _show_parser("IMPORTED KEYS"),
         "UNIQUE KEYS": _show_parser("UNIQUE KEYS"),
@@ -885,6 +896,8 @@ class SnowflakeParser(parser.Parser):
         "TERSE OBJECTS": _show_parser("OBJECTS", terse=True),
         "TERSE TABLES": _show_parser("TABLES", terse=True),
         "TERSE VIEWS": _show_parser("VIEWS", terse=True),
+        "TERSE SEMANTIC VIEWS": _show_parser("SEMANTIC VIEWS", terse=True),
+        "TERSE INDEXES": _show_parser("INDEXES", terse=True),
         "TERSE SEQUENCES": _show_parser("SEQUENCES", terse=True),
         "TERSE USERS": _show_parser("USERS", terse=True),
         # TERSE has no semantic effect for KEYS, so we do not set the terse AST arg
@@ -917,9 +930,18 @@ class SnowflakeParser(parser.Parser):
         "OBJECTS",
         "TABLES",
         "VIEWS",
+        "SEMANTIC VIEWS",
+        "INDEXES",
         "SEQUENCES",
         "UNIQUE KEYS",
         "IMPORTED KEYS",
+    }
+
+    SEMANTIC_KINDS: t.ClassVar = {
+        "SEMANTIC VIEWS",
+        "SEMANTIC DIMENSIONS",
+        "SEMANTIC METRICS",
+        "SEMANTIC FACTS",
     }
 
     NON_TABLE_CREATABLES: t.ClassVar = {"STORAGE INTEGRATION", "TAG", "WAREHOUSE", "STREAMLIT"}
@@ -1118,18 +1140,23 @@ class SnowflakeParser(parser.Parser):
 
     def _parse_listagg(self) -> exp.GroupConcat:
         expression = self._parse_string_agg()
-        if expression.args.get("separator") is None:
-            expression.set("separator", exp.Literal.string(""))
+        expression.set("empty_string_on_empty", True)
         return expression
 
     def _parse_object_construct_keep_null(self) -> exp.JSONObject:
-        index = self._index
-        column = self._parse_column()
-        if column and column.is_star:
-            return self.expression(exp.JSONObject(expressions=[column]))
+        expression = parser.build_var_map(self._parse_function_args())
 
-        self._retreat(index)
-        return self._parse_json_object(agg=False)
+        if isinstance(expression, exp.StarMap):
+            return self.expression(exp.JSONObject(expressions=[expression.this]))
+
+        return self.expression(
+            exp.JSONObject(
+                expressions=[
+                    exp.JSONKeyValue(this=k, expression=v)
+                    for k, v in zip(expression.keys, expression.values)
+                ]
+            )
+        )
 
     # https://docs.snowflake.com/en/sql-reference/functions/date_part.html
     # https://docs.snowflake.com/en/sql-reference/functions-date-time.html#label-supported-date-time-parts
@@ -1145,7 +1172,9 @@ class SnowflakeParser(parser.Parser):
             exp.Extract(this=map_date_part(this, self.dialect), expression=expression)
         )
 
-    def _parse_bracket_key_value(self, is_map: bool = False) -> exp.Expr | None:
+    def _parse_bracket_key_value(
+        self, is_map: bool = False, is_subscript: bool = False
+    ) -> exp.Expr | None:
         if is_map:
             # Keys are strings in Snowflake's objects, see also:
             # - https://docs.snowflake.com/en/sql-reference/data-types-semistructured
@@ -1266,6 +1295,15 @@ class SnowflakeParser(parser.Parser):
 
         return super()._parse_id_var(any_token=any_token, tokens=tokens)
 
+    def _parse_show(self) -> exp.Expr | None:
+        start = self._prev
+        show = self._try_parse(super()._parse_show)
+
+        if not show or self._curr:
+            return self._parse_as_command(start)
+
+        return show
+
     def _parse_show_snowflake(
         self, this: str, terse: bool = False, iceberg: bool = False
     ) -> exp.Show:
@@ -1287,9 +1325,20 @@ class SnowflakeParser(parser.Parser):
                 if self._match_text_seq("PACKAGE"):
                     scope_kind += " PACKAGE"
                 scope = self._parse_table_parts()
+            elif this in self.SEMANTIC_KINDS and self._curr.token_type not in (
+                TokenType.DATABASE,
+                TokenType.SCHEMA,
+            ):
+                if this in self.SCHEMA_KINDS:
+                    scope_kind = "SCHEMA"
+                scope = self._parse_table_parts()
             elif self._match_set(self.DB_CREATABLES):
                 scope_kind = self._prev.text.upper()
-                if self._curr:
+                if (
+                    self._curr
+                    and not self._match_text_seq("STARTS", "WITH", advance=False)
+                    and not self._match_pair(TokenType.LIMIT, TokenType.NUMBER, advance=False)
+                ):
                     scope = self._parse_table_parts()
             elif self._curr:
                 scope_kind = "SCHEMA" if this in self.SCHEMA_KINDS else "TABLE"
@@ -1304,6 +1353,7 @@ class SnowflakeParser(parser.Parser):
                 like=like,
                 scope=scope,
                 scope_kind=scope_kind,
+                for_metric=self._match_text_seq("FOR", "METRIC") and self._parse_column(),
                 starts_with=self._match_text_seq("STARTS", "WITH") and self._parse_string(),
                 limit=self._parse_limit(),
                 from_=self._parse_string() if self._match(TokenType.FROM) else None,
@@ -1427,7 +1477,10 @@ class SnowflakeParser(parser.Parser):
         return self.expression(exp.CredentialsProperty(expressions=self._parse_wrapped_options()))
 
     def _parse_semantic_view(self) -> exp.SemanticView:
-        kwargs: dict[str, t.Any] = {"this": self._parse_table_parts()}
+        kwargs: dict[str, t.Any] = {
+            "this": self._parse_table_parts(),
+            "dimensions_first": self._match_text_seq("DIMENSIONS", advance=False),
+        }
 
         while self._curr and not self._match(TokenType.R_PAREN, advance=False):
             if self._match_texts(("DIMENSIONS", "METRICS", "FACTS")):

@@ -28,6 +28,8 @@ from sqlglot.dialects.dialect import (
     no_map_from_entries_sql,
     no_paren_current_date_sql,
     no_pivot_sql,
+    no_timestamp_sql,
+    session_at_time_zone_sql,
     no_trycast_sql,
     regexp_replace_global_modifier,
     rename_func,
@@ -39,9 +41,11 @@ from sqlglot.dialects.dialect import (
     timestrtotime_sql,
     trim_sql,
     ts_or_ds_add_cast,
+    week_unit_to_dow,
 )
 from sqlglot.generator import unsupported_args
 from sqlglot.helper import ensure_list, seq_get, to_int
+from sqlglot.time import TIMEZONES
 
 
 _REGEXP_FULL_MATCH_METACHARS = frozenset(r"\|*+?{}()[].^$%_")
@@ -61,6 +65,7 @@ DATE_DIFF_BOUNDARY_UNITS = {
     "SECOND",
     "MINUTE",
     "HOUR",
+    "WEEK",
     "MONTH",
     "QUARTER",
     "YEAR",
@@ -105,25 +110,31 @@ def _day_month_year_sql(self: PostgresGenerator, expression: exp.Day | exp.Month
 
 
 def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
-    unit = expression.text("unit").upper() or "DAY"
+    week_start = week_unit_to_dow(expression.unit)
+    unit = "WEEK" if week_start else expression.text("unit").upper() or "DAY"
+    boundary = expression.args.get("date_part_boundary")
 
     # Dialects like MySQL count crossed day boundaries, which maps to DATE subtraction
-    if unit == "DAY" and expression.args.get("date_part_boundary"):
+    if unit == "DAY" and boundary:
         this = exp.cast(expression.this, exp.DType.DATE)
         expr = exp.cast(expression.expression, exp.DType.DATE)
         return self.sql(exp.paren(this - expr))
 
+    def timestamp_sql(operand: exp.Expr) -> str:
+        value: exp.Expr = exp.cast(operand, exp.DType.TIMESTAMP)
+        if boundary and unit in DATE_DIFF_BOUNDARY_UNITS:
+            if week_start and week_start != 1:
+                # Shift the requested week start onto Monday before truncating both operands.
+                shift = (1 - week_start) % 7
+                value = value + exp.Interval(
+                    this=exp.Literal.string(str(shift)), unit=exp.var("DAY")
+                )
+            value = exp.DateTrunc(this=value, unit=exp.Literal.string(unit))
+        return self.sql(value)
+
+    end = timestamp_sql(expression.this)
+    start = timestamp_sql(expression.expression)
     factor = DATE_DIFF_FACTOR.get(unit)
-
-    end = f"CAST({self.sql(expression, 'this')} AS TIMESTAMP)"
-    start = f"CAST({self.sql(expression, 'expression')} AS TIMESTAMP)"
-
-    # The arithmetic below counts complete units between the operands, whereas dialects that set
-    # date_part_boundary count unit boundary crossings, so the operands are truncated down to the
-    # unit to make the two coincide. WEEK is left out: its start day differs across dialects
-    if expression.args.get("date_part_boundary") and unit in DATE_DIFF_BOUNDARY_UNITS:
-        end = self.func("DATE_TRUNC", exp.Literal.string(unit), end)
-        start = self.func("DATE_TRUNC", exp.Literal.string(unit), start)
 
     if factor is not None:
         return f"CAST(EXTRACT(epoch FROM {end} - {start}){factor} AS BIGINT)"
@@ -254,22 +265,17 @@ def _versioned_anyvalue_sql(self: PostgresGenerator, expression: exp.AnyValue) -
 
 
 def _round_sql(self: PostgresGenerator, expression: exp.Round) -> str:
-    this = self.sql(expression, "this")
+    this = expression.this
     decimals = self.sql(expression, "decimals")
 
     if not decimals:
         return self.func("ROUND", this)
 
-    if not expression.type:
-        from sqlglot.optimizer.annotate_types import annotate_types
-
-        expression = annotate_types(expression, dialect=self.dialect)
-
     # ROUND(double precision, integer) is not permitted in Postgres
     # so it's necessary to cast to decimal before rounding.
-    if expression.this.is_type(exp.DType.DOUBLE):
+    if self._with_inferred_type(this).is_type(exp.DType.DOUBLE):
         decimal_type = exp.DType.DECIMAL.into_expr(expressions=expression.expressions)
-        this = self.sql(exp.Cast(this=this, to=decimal_type))
+        this = exp.cast(this, decimal_type)
 
     return self.func("ROUND", this, decimals)
 
@@ -286,6 +292,8 @@ def _left_right_sql(self: PostgresGenerator, expression: exp.Left | exp.Right) -
 
 
 class PostgresGenerator(generator.Generator):
+    BARE_OPERATORS = {"<=>"}
+    DAYOFWEEK_ZERO_BASED = True
     SELECT_KINDS = ()
     VARIANCE_NAME = "VAR_SAMP"
     DATE_PART_WITH_EXPRESSION = "DATE_PART"
@@ -325,6 +333,16 @@ class PostgresGenerator(generator.Generator):
         exp.JSONPathRoot,
         exp.JSONPathSubscript,
     }
+
+    def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
+        return session_at_time_zone_sql(self, expression) or super().attimezone_sql(expression)
+
+    def timestamp_sql(self, expression: exp.Timestamp) -> str:
+        zone = expression.args.get("zone")
+        if zone and zone.name.lower() not in TIMEZONES:
+            # AT TIME ZONE reads an offset string like '+05:30' with the POSIX sign, the reverse of ISO
+            self.unsupported("TIMESTAMP is only supported with a literal named time zone")
+        return no_timestamp_sql(self, expression)
 
     def lateral_sql(self, expression: exp.Lateral) -> str:
         sql = super().lateral_sql(expression)
@@ -390,6 +408,9 @@ class PostgresGenerator(generator.Generator):
         exp.DatetimeAdd: _date_add_sql("+"),
         exp.DatetimeSub: _date_add_sql("-"),
         exp.Day: _day_month_year_sql,
+        exp.DayOfWeekIso: lambda self, e: self.sql(
+            exp.Extract(this=exp.var("ISODOW"), expression=e.this)
+        ),
         exp.Explode: rename_func("UNNEST"),
         exp.ExplodingGenerateSeries: rename_func("GENERATE_SERIES"),
         exp.GenerateSeries: generate_series_sql("GENERATE_SERIES"),
@@ -505,6 +526,9 @@ class PostgresGenerator(generator.Generator):
         post_sql = self.expressions(sqls=post_with, sep=" ", indent=False)
         return sql + self.seg(post_sql, sep=" " if sql else "") if post_sql else sql
 
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.sql(exp.Extract(this=exp.var("DOW"), expression=expression.this))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
             return super().extract_sql(expression)
@@ -525,6 +549,42 @@ class PostgresGenerator(generator.Generator):
             exp.Literal.string(expression.this.encode("latin-1").hex()),
             exp.Literal.string("hex"),
         )
+
+    def hexstring_sql(
+        self, expression: exp.HexString, binary_function_repr: str | None = None
+    ) -> str:
+        # PostgreSQL's X'...' syntax denotes bits, even when the digits form whole bytes.
+        if (
+            self.dialect.HEX_START
+            and not binary_function_repr
+            and expression.literal_type == exp.DType.BINARY
+        ):
+            digits = expression.this
+            if len(digits) % 2:
+                digits = f"0{digits}"
+            return self.func("DECODE", exp.Literal.string(digits), exp.Literal.string("hex"))
+        return super().hexstring_sql(expression, binary_function_repr)
+
+    def encode_sql(self, expression: exp.Encode) -> str:
+        charset = expression.args.get("charset")
+        # PostgreSQL ENCODE takes a binary output format. CONVERT_TO encodes text as bytes.
+        if charset and charset.is_string and charset.name.lower() in ("utf-8", "utf8"):
+            return self.func("CONVERT_TO", expression.this, charset)
+        return self.function_fallback_sql(expression)
+
+    def _hex_md5_sql(self, expression: exp.Hex) -> str | None:
+        digest = expression.this.unnest()
+        if isinstance(digest, exp.MD5Digest) and not digest.expressions:
+            return self.func("MD5", digest.this)
+        return None
+
+    def hex_sql(self, expression: exp.Hex) -> str:
+        self._warn_unsupported_arg(expression, "case")
+        md5 = self._hex_md5_sql(expression)
+        return self.func("UPPER", md5) if md5 else super().hex_sql(expression)
+
+    def lowerhex_sql(self, expression: exp.LowerHex) -> str:
+        return self._hex_md5_sql(expression) or super().lowerhex_sql(expression)
 
     def jsonobjectagg_sql(self, expression: exp.JSONObjectAgg) -> str:
         args = expression.expressions
@@ -576,14 +636,23 @@ class PostgresGenerator(generator.Generator):
                     )
                 return self.sql(generate_series)
 
-            from sqlglot.optimizer.annotate_types import annotate_types
+            # Repeated casts to the same type hide a JSON source behind an array-typed cast
+            inner = arg
+            while (
+                isinstance(inner, exp.Cast)
+                and isinstance(inner.this, exp.Cast)
+                and inner.this.to == inner.to
+            ):
+                inner = inner.this
+            if inner is not arg and inner.this.is_type(exp.DType.JSON):
+                arg = inner
 
-            this = annotate_types(arg, dialect=self.dialect)
-            if this.is_type("array<json>"):
-                while isinstance(this, exp.Cast):
-                    this = this.this
-
-                arg_as_json = self.sql(exp.cast(this, exp.DType.JSON))
+            if (
+                isinstance(arg, exp.Cast)
+                and arg.to.is_type("array<json>")
+                and not arg.this.is_type(exp.DType.ARRAY)
+            ):
+                arg_as_json = self.sql(exp.cast(arg.this, exp.DType.JSON))
                 alias = self.sql(expression, "alias")
                 alias = f" AS {alias}" if alias else ""
 
@@ -591,6 +660,12 @@ class PostgresGenerator(generator.Generator):
                     self.unsupported("Unsupported JSON_ARRAY_ELEMENTS with offset")
 
                 return f"JSON_ARRAY_ELEMENTS({arg_as_json}){alias}"
+
+            # PostgreSQL before 16 requires an alias for subqueries in FROM.
+            if query := transforms.unnest_with_offset(expression, require_alias=True):
+                if isinstance(expression.parent, exp.Join):
+                    return self.sql(exp.Lateral(this=query))
+                return self.sql(query)
 
         return super().unnest_sql(expression)
 
@@ -657,6 +732,17 @@ class PostgresGenerator(generator.Generator):
 
         return f"{func_name}{inline_array_sql(self, expression)}"
 
+    def struct_sql(self, expression: exp.Struct) -> str:
+        fields = expression.expressions
+
+        if any(isinstance(e, (exp.PropertyEQ, exp.Alias)) for e in fields):
+            self.unsupported("PostgreSQL does not support named structs")
+
+        return self.func(
+            "ROW",
+            *[e.expression if isinstance(e, exp.PropertyEQ) else e.unalias() for e in fields],
+        )
+
     def computedcolumnconstraint_sql(self, expression: exp.ComputedColumnConstraint) -> str:
         return f"GENERATED ALWAYS AS ({self.sql(expression, 'this')}) STORED"
 
@@ -683,6 +769,15 @@ class PostgresGenerator(generator.Generator):
 
         predicate = exp.SimilarTo(this=expression.this, expression=expression.expression)
         return self.sql(exp.paren(predicate, copy=False))
+
+    # PostgreSQL reads adjacent +~ and ~+ as single operator names.
+    def pos_sql(self, expression: exp.Pos) -> str:
+        operand = self.sql(expression, "this")
+        return f"+ {operand}" if operand.startswith("~") else f"+{operand}"
+
+    def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
+        operand = self.sql(expression, "this")
+        return f"~ {operand}" if operand.startswith("+") else f"~{operand}"
 
     def regexplike_sql(self, expression: exp.RegexpLike) -> str:
         flag = expression.args.get("flag")

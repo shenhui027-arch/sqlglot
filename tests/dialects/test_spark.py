@@ -9,6 +9,34 @@ from tests.dialects.test_dialect import Validator
 class TestSpark(Validator):
     dialect = "spark"
 
+    def test_predicate_precedence(self):
+        for sql, grouped in (
+            ("FALSE = TRUE < FALSE", "(FALSE = TRUE) < FALSE"),
+            ("1 <> 2 < TRUE", "(1 <> 2) < TRUE"),
+            ("1 < 2 == TRUE", "(1 < 2) == TRUE"),
+            ("FALSE <=> TRUE < FALSE", "(FALSE <=> TRUE) < FALSE"),
+            ("1 = 2 IN (FALSE)", "(1 = 2) IN (FALSE)"),
+            ("1 == 2 NOT IN (TRUE)", "(1 == 2) NOT IN (TRUE)"),
+            ("1 = 1 BETWEEN FALSE AND TRUE", "(1 = 1) BETWEEN FALSE AND TRUE"),
+            ("FALSE BETWEEN 1 = 2 AND 1 < 3", "FALSE BETWEEN (1 = 2) AND (1 < 3)"),
+            ("'a' = 'b' LIKE 'false'", "('a' = 'b') LIKE 'false'"),
+            ("'true' NOT LIKE 1 = 2", "'true' NOT LIKE (1 = 2)"),
+            ("1 = 2 RLIKE '^false$'", "(1 = 2) RLIKE '^false$'"),
+        ):
+            expected = self.parse_one(f"SELECT {grouped}")
+            for dialect in ("spark2", "spark", "databricks"):
+                with self.subTest(sql=sql, dialect=dialect):
+                    self.assertEqual(parse_one(f"SELECT {sql}", read=dialect), expected)
+
+        self.validate_identity("SELECT FALSE = (TRUE < FALSE)")
+        self.validate_identity("SELECT 1 = 2 ILIKE 'FALSE'", "SELECT (1 = 2) ILIKE 'FALSE'")
+        self.validate_identity(
+            "SELECT LIKE('1', '1') = TRUE < TRUE", "SELECT (('1' LIKE '1') = TRUE) < TRUE"
+        )
+        self.validate_identity(
+            "SELECT TRUE = ILIKE('a', 'A', '!')", "SELECT TRUE = ('a' ILIKE 'A' ESCAPE '!')"
+        )
+
     def test_merge_schema_evolution(self):
         sql = (
             "MERGE WITH SCHEMA EVOLUTION INTO target AS t USING source AS s ON t.id = s.id "
@@ -420,6 +448,8 @@ TBLPROPERTIES (
         )
 
     def test_spark(self):
+        self.validate_identity("SELECT -+2147483648, -(+2147483648)")
+
         # COLLATE on CHAR/VARCHAR should be preserved when the type is rewritten to STRING
         self.validate_identity(
             "SELECT CAST('a' AS CHAR(10) COLLATE UTF8_BINARY)",
@@ -469,6 +499,14 @@ TBLPROPERTIES (
         self.validate_identity("first_value(col, true)", "FIRST_VALUE(col) IGNORE NULLS")
         self.validate_identity("last(col, true)", "LAST(col) IGNORE NULLS")
         self.validate_identity("last_value(col, true)", "LAST_VALUE(col) IGNORE NULLS")
+        for null_treatment in ("IGNORE NULLS", "RESPECT NULLS"):
+            self.validate_identity(
+                f"SELECT SUM(LAST_VALUE(x) {null_treatment} OVER (ORDER BY d)) OVER () FROM t"
+            )
+            self.validate_identity(
+                f"SELECT SUM(LAST_VALUE(x {null_treatment}) OVER (ORDER BY d)) OVER () FROM t",
+                f"SELECT SUM(LAST_VALUE(x) {null_treatment} OVER (ORDER BY d)) OVER () FROM t",
+            )
         self.validate_identity("DESCRIBE EXTENDED db.tbl")
         self.validate_identity("SELECT * FROM test TABLESAMPLE (50 PERCENT)")
         self.validate_identity("SELECT * FROM test TABLESAMPLE (5 ROWS)")
@@ -479,6 +517,15 @@ TBLPROPERTIES (
         self.validate_identity("SELECT * FROM t1 SEMI JOIN t2 ON t1.x = t2.x")
         self.validate_identity("SELECT TRANSFORM(ARRAY(1, 2, 3), x -> x + 1)")
         self.validate_identity("SELECT TRANSFORM(ARRAY(1, 2, 3), (x, i) -> x + i)")
+        self.validate_identity(
+            "SELECT TRANSFORM(ARRAY(1), o -> o + outer) FROM (SELECT 3 AS outer)"
+        )
+        self.validate_identity("SELECT TRANSFORM(ARRAY(1), outer -> outer + 1)")
+        self.validate_identity("SELECT TRANSFORM(ARRAY(1), inner -> inner + 1)")
+        self.validate_identity("SELECT TRANSFORM(ARRAY(1), cross -> cross + 1)")
+        self.validate_identity(
+            "SELECT outer, inner, cross FROM (SELECT 1 AS outer, 2 AS inner, 3 AS cross) AS t CROSS JOIN u INNER JOIN v ON outer = inner LEFT OUTER JOIN w ON inner = cross"
+        )
         self.validate_identity("REFRESH TABLE a.b.c")
         self.validate_identity("REFRESH FUNCTION db.func1", check_command_warning=True)
         self.validate_identity("INTERVAL '-86' DAYS")
@@ -780,7 +827,7 @@ TBLPROPERTIES (
         self.validate_all(
             "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30')",
             write={
-                "duckdb": "SELECT DATE_DIFF('MONTH', CAST('1996-10-30' AS DATE), CAST('1997-02-28 10:30:00' AS DATE)) + CASE WHEN DAY(CAST('1997-02-28 10:30:00' AS DATE)) = DAY(LAST_DAY(CAST('1997-02-28 10:30:00' AS DATE))) AND DAY(CAST('1996-10-30' AS DATE)) = DAY(LAST_DAY(CAST('1996-10-30' AS DATE))) THEN 0 ELSE (DAY(CAST('1997-02-28 10:30:00' AS DATE)) - DAY(CAST('1996-10-30' AS DATE))) / 31.0 END",
+                "duckdb": "SELECT DATE_DIFF('MONTH', CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) + CASE WHEN DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) = DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)) OR (DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE))) AND DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)))) THEN 0 ELSE (DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) - DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE))) / 31.0 + (DATE_DIFF('SECOND', CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS TIMESTAMP)) - DATE_DIFF('SECOND', CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS TIMESTAMP))) / 2678400.0 END",
                 "hive": "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30')",
                 "spark": "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30')",
             },
@@ -788,9 +835,16 @@ TBLPROPERTIES (
         self.validate_all(
             "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30', FALSE)",
             write={
-                "duckdb": "SELECT DATE_DIFF('MONTH', CAST('1996-10-30' AS DATE), CAST('1997-02-28 10:30:00' AS DATE)) + CASE WHEN DAY(CAST('1997-02-28 10:30:00' AS DATE)) = DAY(LAST_DAY(CAST('1997-02-28 10:30:00' AS DATE))) AND DAY(CAST('1996-10-30' AS DATE)) = DAY(LAST_DAY(CAST('1996-10-30' AS DATE))) THEN 0 ELSE (DAY(CAST('1997-02-28 10:30:00' AS DATE)) - DAY(CAST('1996-10-30' AS DATE))) / 31.0 END",
+                "duckdb": "SELECT DATE_DIFF('MONTH', CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) + CASE WHEN DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) = DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)) OR (DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE))) AND DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE)))) THEN 0 ELSE (DAY(CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE)) - DAY(CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE))) / 31.0 + (DATE_DIFF('SECOND', CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1997-02-28 10:30:00' AS TIMESTAMPTZ) AS TIMESTAMP)) - DATE_DIFF('SECOND', CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS DATE), CAST(CAST('1996-10-30' AS TIMESTAMPTZ) AS TIMESTAMP))) / 2678400.0 END",
                 "hive": "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30')",
                 "spark": "SELECT MONTHS_BETWEEN('1997-02-28 10:30:00', '1996-10-30', FALSE)",
+            },
+        )
+        self.validate_all(
+            "SELECT MONTHS_BETWEEN('2024-01-02 01:00:00+01:00', '2024-01-01 00:00:00+00:00')",
+            write={
+                "duckdb": "SELECT DATE_DIFF('MONTH', CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE), CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE)) + CASE WHEN DAY(CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE)) = DAY(CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE)) OR (DAY(CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE))) AND DAY(CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE)) = DAY(LAST_DAY(CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE)))) THEN 0 ELSE (DAY(CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE)) - DAY(CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE))) / 31.0 + (DATE_DIFF('SECOND', CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS DATE), CAST(CAST('2024-01-02 01:00:00+01:00' AS TIMESTAMPTZ) AS TIMESTAMP)) - DATE_DIFF('SECOND', CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATE), CAST(CAST('2024-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS TIMESTAMP))) / 2678400.0 END",
+                "spark": "SELECT MONTHS_BETWEEN('2024-01-02 01:00:00+01:00', '2024-01-01 00:00:00+00:00')",
             },
         )
         self.validate_all(
@@ -974,6 +1028,7 @@ TBLPROPERTIES (
         self.validate_all(
             "SELECT * FROM ((VALUES 1))", write={"spark": "SELECT * FROM (VALUES (1))"}
         )
+        self.validate_identity("SELECT * FROM (VALUES (1, 2) AS v(x, y) JOIN b ON v.x = b.x)")
         self.validate_all(
             "SELECT CAST(STRUCT('fooo') AS STRUCT<a: VARCHAR(2)>)",
             write={"spark": "SELECT CAST(STRUCT('fooo' AS col1) AS STRUCT<a: STRING>)"},
@@ -1042,6 +1097,11 @@ TBLPROPERTIES (
                 "databricks": "SELECT * FROM quarterly_sales PIVOT(SUM(amount) AS amount, 'dummy' AS bar FOR quarter IN ('2023_Q1'))",
             },
         )
+
+        self.validate_identity("SELECT * FROM t PIVOT(FIRST(x).c FOR y IN (1))")
+        self.validate_identity("SELECT * FROM t PIVOT(FIRST(x).c AS a FOR y IN (1))")
+        self.validate_identity("SELECT * FROM t PIVOT(FIRST(x)[0] FOR y IN (1))")
+        self.validate_identity("SELECT * FROM t PIVOT((FIRST(x).c) FOR y IN (1))")
 
         for data_type in (
             "BOOLEAN",
@@ -1290,7 +1350,7 @@ TBLPROPERTIES (
         self.validate_all(
             "STRING_AGG(x, ', ')",
             write={
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(x), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(x, ', ')",
                 "spark": "LISTAGG(x, ', ')",
             },
@@ -1302,7 +1362,7 @@ TBLPROPERTIES (
                 "databricks": "LISTAGG(ALL x, ', ')",
             },
             write={
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(x), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(x, ', ')",
                 "spark": "LISTAGG(x, ', ')",
             },
@@ -1946,4 +2006,56 @@ TBLPROPERTIES (
                 "snowflake": "SELECT IFF(b <> 0, a / b, NULL)",
                 "duckdb": "SELECT CASE WHEN b <> 0 THEN a / b ELSE NULL END",
             },
+        )
+
+    def test_keywords_as_identifiers(self):
+        self.validate_identity("SELECT TRANSFORM(arr, values -> values + 1) AS x FROM t")
+        self.validate_identity(
+            "SELECT AGGREGATE(arr, 0, (acc, values) -> acc + values) AS x FROM t"
+        )
+        self.validate_identity("SELECT values, insert FROM t WHERE insert > 0 AND values > 0")
+        self.validate_identity("SELECT COALESCE(values, 0), x IN (values + 1, 2) FROM t")
+        self.validate_identity("SELECT 5 AS insert, 6 AS values")
+        self.validate_identity(
+            "SELECT x insert FROM t insert", "SELECT x AS insert FROM t AS insert"
+        )
+        self.validate_identity(
+            "FROM x t INSERT OVERWRITE TABLE a SELECT k INSERT INTO b SELECT v",
+            "FROM x AS t INSERT OVERWRITE TABLE a SELECT k INSERT INTO b SELECT v",
+        )
+        self.validate_identity("VALUES -1, -2 LIMIT 1", "VALUES (-1), (-2) LIMIT 1")
+        self.validate_identity(
+            "SELECT EXISTS(VALUES -1), EXISTS(VALUES ARRAY(1)), 2 IN (VALUES -1) FROM t",
+            "SELECT EXISTS(VALUES (-1)), EXISTS(VALUES (ARRAY(1))), 2 IN (VALUES - 1) FROM t",
+        )
+        self.validate_identity(
+            "SELECT FIRST(values IGNORE NULLS) FROM t", "SELECT FIRST(values) IGNORE NULLS FROM t"
+        )
+        self.validate_identity(
+            "SELECT -1 IN (VALUES -1 UNION ALL SELECT 2), 2 IN (VALUES -1, 1 UNION ALL SELECT 2)",
+            "SELECT -1 IN (SELECT * FROM VALUES (-1) AS _values UNION ALL SELECT 2), "
+            "2 IN (SELECT * FROM VALUES (-1), (1) AS _values UNION ALL SELECT 2)",
+        )
+        self.validate_identity(
+            "SELECT 1 IN (VALUES CASE WHEN TRUE THEN 1 ELSE 0 END UNION ALL SELECT 2), "
+            "TRUE IN (VALUES NOT FALSE UNION ALL SELECT FALSE), "
+            "CURRENT_DATE IN (VALUES CURRENT_DATE UNION ALL SELECT DATE '2020-01-01'), "
+            "INTERVAL 1 DAY IN (VALUES INTERVAL 1 DAY UNION ALL SELECT INTERVAL 2 DAY), "
+            "-2 IN (VALUES ~1 UNION ALL SELECT 2), "
+            "1 IN (VALUES CAST(1 AS INT) UNION ALL SELECT 2), "
+            "DATE '2020-01-01' IN (VALUES DATE '2020-01-01' UNION ALL SELECT DATE '2020-01-02')",
+            "SELECT 1 IN (SELECT * FROM VALUES (CASE WHEN TRUE THEN 1 ELSE 0 END) AS _values UNION ALL SELECT 2), "
+            "TRUE IN (SELECT * FROM VALUES (NOT FALSE) AS _values UNION ALL SELECT FALSE), "
+            "CURRENT_DATE IN (SELECT * FROM VALUES (CURRENT_DATE) AS _values UNION ALL SELECT CAST('2020-01-01' AS DATE)), "
+            "INTERVAL '1' DAY IN (SELECT * FROM VALUES (INTERVAL '1' DAY) AS _values UNION ALL SELECT INTERVAL '2' DAY), "
+            "-2 IN (SELECT * FROM VALUES (~1) AS _values UNION ALL SELECT 2), "
+            "1 IN (SELECT * FROM VALUES (CAST(1 AS INT)) AS _values UNION ALL SELECT 2), "
+            "CAST('2020-01-01' AS DATE) IN (SELECT * FROM VALUES (CAST('2020-01-01' AS DATE)) AS _values UNION ALL SELECT CAST('2020-01-02' AS DATE))",
+        )
+        self.validate_identity(
+            "WITH a AS (VALUES ARRAY(1)) SELECT * FROM a",
+            "WITH a AS (SELECT * FROM VALUES (ARRAY(1)) AS _values) SELECT * FROM a",
+        )
+        self.validate_identity(
+            "FROM x INSERT OVERWRITE TABLE a SELECT k GROUP BY k WITH ROLLUP INSERT INTO b SELECT v"
         )

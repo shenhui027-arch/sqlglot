@@ -299,8 +299,8 @@ class Expr:
         """
         raise NotImplementedError
 
-    def iter_expressions(self: E, reverse: bool = False) -> Iterator[E]:
-        """Yields the key and expression for all arguments, exploding list args."""
+    def iter_expressions(self, reverse: bool = False) -> Iterator[Expr]:
+        """Yields child expressions, expanding list arguments."""
         raise NotImplementedError
 
     def find(self, *expression_types: Type[E], bfs: bool = True) -> E | None:
@@ -1153,14 +1153,14 @@ class Expression(Expr):
             return self.parent.depth + 1
         return 0
 
-    def iter_expressions(self: E, reverse: bool = False) -> Iterator[E]:
+    def iter_expressions(self, reverse: bool = False) -> Iterator[Expr]:
         for vs in reversed(self.args.values()) if reverse else self.args.values():
             if isinstance(vs, list):
                 for v in reversed(vs) if reverse else vs:
                     if isinstance(v, Expr):
-                        yield t.cast(E, v)
+                        yield v
             elif isinstance(vs, Expr):
-                yield t.cast(E, vs)
+                yield vs
 
     def find(self, *expression_types: Type[E], bfs: bool = True) -> E | None:
         return next(self.find_all(*expression_types, bfs=bfs), None)
@@ -1201,7 +1201,7 @@ class Expression(Expr):
             yield from self.dfs(prune=prune)
 
     def dfs(self, prune: t.Callable[[Expr], bool] | None = None) -> Iterator[Expr]:
-        stack = [self]
+        stack: list[Expr] = [self]
 
         while stack:
             node = stack.pop()
@@ -1620,6 +1620,8 @@ class Refresh(Expression):
         "partition_end": False,
         "force": False,
         "mode": False,
+        "method": False,
+        "partitions": False,
     }
 
 
@@ -1782,7 +1784,7 @@ class Literal(Expression, Condition):
         try:
             to_py = lit.to_py()
             if not isinstance(to_py, str) and to_py < 0:
-                lit.set("this", str(abs(to_py)))
+                lit.set("this", str(to_py.copy_abs() if isinstance(to_py, Decimal) else abs(to_py)))
                 return Neg(this=lit)
         except Exception:
             pass
@@ -1983,10 +1985,16 @@ class Bracket(Expression, Condition):
         "this": True,
         "expressions": True,
         "offset": False,
+        "source_offset": False,  # Array base of an unadjusted subscript in the source dialect.
         "safe": False,
         "returns_list_for_maps": False,
         "json_access": False,
     }
+
+    @property
+    def index_offset(self) -> int:
+        offset = self.args.get("offset")
+        return (self.args.get("source_offset") or 0) if offset is None else offset
 
     @property
     def output_name(self) -> str:
@@ -2547,7 +2555,6 @@ def convert(value: t.Any, copy: bool = False) -> Expr:
 
 
 QUERY_MODIFIERS = {
-    "match": False,
     "laterals": False,
     "joins": False,
     "connect": False,

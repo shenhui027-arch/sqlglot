@@ -6,6 +6,7 @@ from sqlglot import exp, parser
 from sqlglot.trie import new_trie
 from sqlglot.dialects.dialect import (
     binary_from_function,
+    build_dayofweek_zero_based,
     build_default_decimal_type,
     build_formatted_time,
     build_regexp_extract,
@@ -120,6 +121,8 @@ _parse_regexp_full_match = binary_range_parser(exp.RegexpFullMatch)
 
 
 class DuckDBParser(parser.Parser):
+    EXTRACT_FUNCTIONS = dict.fromkeys(("DAYOFWEEK", "DOW", "WEEKDAY"), build_dayofweek_zero_based)
+
     SUPPORTS_TABLE_QUERY = True
 
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
@@ -128,6 +131,7 @@ class DuckDBParser(parser.Parser):
     PIVOT_COLUMN_NAMING = "agg_name_if_aliased_or_multiple"
 
     SUPPORTS_DIRECTED_JOIN = False
+    SUPPORTS_CROSS_NATURAL_JOIN_CONDITIONS = False
 
     JOIN_KINDS = parser.Parser.JOIN_KINDS - {TokenType.STRAIGHT_JOIN}
 
@@ -139,7 +143,10 @@ class DuckDBParser(parser.Parser):
         TokenType.SESSION_USER: exp.SessionUser,
     }
 
-    BITWISE = {k: v for k, v in parser.Parser.BITWISE.items() if k != TokenType.CARET}
+    BITWISE = {
+        **{k: v for k, v in parser.Parser.BITWISE.items() if k != TokenType.CARET},
+        TokenType.LT_EQ_GT: exp.CosineDistance,
+    }
 
     COLUMN_OPERATORS = {
         k: v
@@ -180,6 +187,8 @@ class DuckDBParser(parser.Parser):
             lambda args: exp.ArrayDistinct(this=seq_get(args, 0), check_null=False),
         ),
         "ANY_VALUE": lambda args: exp.IgnoreNulls(this=exp.AnyValue.from_arg_list(args)),
+        "ARG_MAX_NULL": parser.build_arg_max_or_min_with_nulls(exp.ArgMax),
+        "ARG_MIN_NULL": parser.build_arg_max_or_min_with_nulls(exp.ArgMin),
         "ARRAY_PREPEND": _build_array_prepend,
         "ARRAY_REVERSE_SORT": _build_list_sort("ARRAY_REVERSE_SORT", desc=True),
         "ARRAY_SORT": _build_list_sort("ARRAY_SORT"),
@@ -201,6 +210,7 @@ class DuckDBParser(parser.Parser):
         "DATE_DIFF": _build_date_diff,
         "DATE_TRUNC": _build_date_trunc,
         "DATETRUNC": _build_date_trunc,
+        **dict.fromkeys(("DAYOFWEEK", "WEEKDAY"), build_dayofweek_zero_based),
         "DECODE": lambda args: exp.Decode(
             this=seq_get(args, 0), charset=exp.Literal.string("utf-8")
         ),
@@ -280,6 +290,7 @@ class DuckDBParser(parser.Parser):
         **dict.fromkeys(
             ("GROUP_CONCAT", "LISTAGG", "STRINGAGG"), lambda self: self._parse_string_agg()
         ),
+        **parser.parse_distinct_arg_functions("ARG_MAX_NULL", "ARG_MIN_NULL"),
         "APPROX_QUANTILE": lambda self: self._parse_distinct_arg_function(exp.ApproxQuantile),
         "MAX": lambda self: self._parse_min_max(exp.Max),
         "MIN": lambda self: self._parse_min_max(exp.Min),
@@ -355,6 +366,13 @@ class DuckDBParser(parser.Parser):
     def _parse_trigger_execute(self) -> exp.Expr | None:
         body = self._try_parse(self._parse_statement)
         return body if not self._curr else None
+
+    def _parse_property(self) -> exp.Expr | list[exp.Expr] | None:
+        if self._curr.text.upper() == "DEFER_BINDING" and self._match_set(
+            (TokenType.VAR, TokenType.IDENTIFIER)
+        ):
+            return self._parse_property_assignment(exp.DeferBindingProperty)
+        return super()._parse_property()
 
     def _parse_function_properties(self) -> exp.Properties | None:
         if self._match(TokenType.TABLE):
@@ -506,14 +524,19 @@ class DuckDBParser(parser.Parser):
 
         return sample
 
+    def _parse_bracket_key_value(
+        self, is_map: bool = False, is_subscript: bool = False
+    ) -> exp.Expr | None:
+        if is_subscript and self._match(TokenType.COLON, advance=False):
+            return self._parse_slice(None)
+        return super()._parse_bracket_key_value(is_map=is_map, is_subscript=is_subscript)
+
     def _parse_bracket(self, this: exp.Expr | None = None) -> exp.Expr | None:
-        bracket = super()._parse_bracket(this)
-
-        if self.dialect.version < (1, 2) and isinstance(bracket, exp.Bracket):
+        if self.dialect.version < (1, 2) and isinstance(this, exp.Bracket):
             # https://duckdb.org/2025/02/05/announcing-duckdb-120.html#breaking-changes
-            bracket.set("returns_list_for_maps", True)
+            this.set("returns_list_for_maps", True)
 
-        return bracket
+        return super()._parse_bracket(this)
 
     def _parse_map(self) -> exp.ToMap | exp.Map:
         if self._match(TokenType.L_BRACE, advance=False):

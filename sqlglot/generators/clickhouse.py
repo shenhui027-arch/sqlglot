@@ -70,12 +70,13 @@ def _lower_func(sql: str) -> str:
 
 def _quantile_sql(self: ClickHouseGenerator, expression: exp.Quantile) -> str:
     quantile = expression.args["quantile"]
+    approx = isinstance(expression, exp.ApproxQuantile)
     args = f"({self.sql(expression, 'this')})"
 
     if isinstance(quantile, exp.Array):
-        func = self.func("quantiles", *quantile)
+        func = self.func("quantiles" if approx else "quantilesExact", *quantile)
     else:
-        func = self.func("quantile", quantile)
+        func = self.func("quantile" if approx else "quantileExact", quantile)
 
     return func + args
 
@@ -184,6 +185,7 @@ class ClickHouseGenerator(generator.Generator):
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_NESTED_JSON_SELECT = True
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -298,6 +300,9 @@ class ClickHouseGenerator(generator.Generator):
         **{k: v for k, v in generator.Generator.TRANSFORMS.items() if k != exp.AutoRefreshProperty},
         exp.AnyValue: rename_func("any"),
         exp.ApproxDistinct: rename_func("uniq"),
+        exp.ApproxQuantile: unsupported_args("accuracy", "weight", "error_tolerance")(
+            _quantile_sql
+        ),
         exp.ArrayDistinct: rename_func("arrayDistinct"),
         exp.ArrayConcat: rename_func("arrayConcat"),
         exp.ArrayContains: rename_func("has"),
@@ -448,6 +453,11 @@ class ClickHouseGenerator(generator.Generator):
         exp.DType.POLYGON,
         exp.DType.MULTIPOLYGON,
     }
+
+    def dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func(
+            "toDayOfWeek", expression.this, "2" if expression.args.get("zero_based") else "3"
+        )
 
     def arrayremove_sql(self, expression: exp.ArrayRemove) -> str:
         return remove_from_array_using_filter(
@@ -773,9 +783,6 @@ class ClickHouseGenerator(generator.Generator):
 
     def projectiondef_sql(self, expression: exp.ProjectionDef) -> str:
         return f"PROJECTION {self.sql(expression.this)} {self.wrap(expression.expression)}"
-
-    def nestedjsonselect_sql(self, expression: exp.NestedJSONSelect) -> str:
-        return f"{self.sql(expression, 'this')}.^{self.sql(expression, 'expression')}"
 
     def is_sql(self, expression: exp.Is) -> str:
         is_sql = super().is_sql(expression)

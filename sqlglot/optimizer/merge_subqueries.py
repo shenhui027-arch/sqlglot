@@ -7,8 +7,12 @@ from itertools import chain
 
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name, seq_get
-from sqlglot.optimizer.helpers import is_implicit_group_by_all, projection_has_aggregate
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
+from sqlglot.optimizer.helpers import (
+    has_implicit_grouping,
+    is_implicit_group_by_all,
+    projection_has_aggregate,
+)
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope, traverse_scope
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -243,6 +247,12 @@ def merge_derived_tables(
     return expression
 
 
+def _is_numeric_literal(expression: exp.Expr) -> bool:
+    while isinstance(expression, (exp.Paren, exp.Neg)):
+        expression = expression.this
+    return expression.is_number
+
+
 def _mergeable(
     outer_scope: Scope,
     inner_scope: Scope,
@@ -285,11 +295,9 @@ def _mergeable(
         """A window function's result depends on the full row set it sees, so merging the
         subquery into the outer query is unsafe when:
           - the outer query filters or joins (WHERE/JOIN), which changes that row set,
-          - the outer query is a bare GROUP BY ALL, which implicitly groups by every
-            projection (unlike ALL as a grouping-sets modifier, e.g. GROUP BY ALL
-            CUBE (...)), or
-          - a window column is referenced in an operation that isn't pushed down
-            (GROUP BY, ORDER BY, HAVING, aggregate).
+          - the outer query infers grouping keys from its projections (GROUP BY ALL or AUTO), or
+          - a window column is referenced in a correlated subquery or in an operation
+            that isn't pushed down (GROUP BY, ORDER BY, HAVING, aggregate).
         """
         if not window_aliases:
             return False
@@ -297,13 +305,14 @@ def _mergeable(
         if outer_args.get("where") or outer_args.get("joins"):
             return True
 
-        if is_implicit_group_by_all(t.cast(exp.Select, outer)):
+        if has_implicit_grouping(t.cast(exp.Select, outer)):
             return True
 
         return any(
             column.table == inner_name
             and column.name in window_aliases
-            and column.find_ancestor(exp.Group, exp.Order, exp.Having, exp.AggFunc)
+            and column.find_ancestor(exp.Query, exp.Group, exp.Order, exp.Having, exp.AggFunc)
+            is not outer
             for column in outer_scope.columns
         )
 
@@ -431,18 +440,37 @@ def _mergeable(
             joins = node.parent.args.get("joins", [])[start:]
             node = node.parent
 
+        # A join can null-extend this source, so its filter must still apply before that
+        # join. Merging applies it too late if the filter lands in:
+        # - the ON that encloses the source's own nested RIGHT/FULL join, or
+        # - the outer WHERE: always for a FROM source, and for a JOIN source whenever
+        #   _merge_where can't keep it in ON (correlated, or containing a subquery).
+        if where and (
+            node is source
+            or isinstance(from_or_join, exp.From)
+            or inner_scope.external_columns
+            or where.find(exp.Query)
+        ):
+            return True
+
         referenced = {c.name for c in outer_scope.columns if c.table == inner_name}
         return any(
             name in referenced and not _is_null_propagating(projection)
             for name, projection in projections.items()
         )
 
+    inner_from = inner_select.args.get("from_")
+    joins = inner_select.args.get("joins")
+    where = inner_select.args.get("where")
     if (
         not isinstance(outer, exp.Select)
         or outer.is_star
         or not isinstance(inner_select, exp.Select)
         or any(v for k, v in inner_select.args.items() if k in UNMERGABLE_ARGS)
-        or inner_select.args.get("from_") is None
+        # A parenthesized join exposes its members, not a single source to lift.
+        or not inner_from
+        or inner_from.alias_or_name not in inner_scope.sources
+        or (joins and any(j.alias_or_name not in inner_scope.sources for j in joins))
         or outer_scope.pivots
         # Merging can move filters and projections across row pairing and padding.
         or any(
@@ -453,16 +481,14 @@ def _mergeable(
             for join in scope.find_all(exp.Join)
         )
         or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
-        or (isinstance(from_or_join, exp.Join) and inner_select.args.get("joins"))
+        # _merge_joins, and _merge_where's ON placement, assume the outer SELECT's join list.
         or (
-            isinstance(from_or_join, exp.Join)
-            and inner_select.args.get("where")
-            and from_or_join.side in ("FULL", "LEFT", "RIGHT")
+            (joins or (where and isinstance(from_or_join, exp.Join)))
+            and (source.parent is not from_or_join or from_or_join.parent is not outer)
         )
         or (
-            isinstance(from_or_join, exp.From)
-            and inner_select.args.get("where")
-            and any(j.side in ("FULL", "RIGHT") for j in outer_args.get("joins", []))
+            isinstance(from_or_join, exp.Join)
+            and (joins or (where and from_or_join.side in ("FULL", "LEFT", "RIGHT")))
         )
         or (inner_select.args.get("order") and outer_scope.is_set_operation)
         or isinstance(seq_get(inner_select.expressions, 0), exp.QueryTransform)
@@ -472,6 +498,7 @@ def _mergeable(
     # Single pass over the projections: replaces the separate AggFunc/Select/Explode and
     # Window tree walks, and precomputes what the checks below need per-projection.
     window_aliases: set[str] = set()
+    volatile_aliases: set[str] = set()
     number_literal_aliases: set[str] = set()
     column_free_aliases: set[str] = set()
     projections: dict[str, exp.Expr] = {}
@@ -479,7 +506,7 @@ def _mergeable(
     for s in inner_select.selects:
         name = s.alias_or_name
         projections[name] = s
-        if s.unalias().is_number:
+        if _is_numeric_literal(s.unalias()):
             number_literal_aliases.add(name)
         has_column = False
         for node in s.walk():
@@ -487,10 +514,28 @@ def _mergeable(
                 return False
             if isinstance(node, exp.Window):
                 window_aliases.add(name)
+            elif isinstance(node, exp.NONDETERMINISTIC_FUNCTIONS):
+                volatile_aliases.add(name)
             if isinstance(node, exp.Column):
                 has_column = True
         if not has_column:
             column_free_aliases.add(name)
+
+    if volatile_aliases:
+        seen: set[str] = set()
+        for column in outer_scope.source_columns(inner_name):
+            name = column.name
+            if name in volatile_aliases:
+                if name in seen or column.find_ancestor(exp.Lambda, exp.Select) is not outer:
+                    return False
+                seen.add(name)
+
+        # Even one reference may be evaluated repeatedly if the outer query multiplies rows.
+        if seen and (
+            outer_scope.find(exp.Join, exp.Lateral)
+            or any(find_in_scope(s, *exp.SET_RETURNING_FUNCTIONS) for s in outer.selects)
+        ):
+            return False
 
     external_sources = {column.table for column in inner_scope.external_columns}
     if external_sources:
@@ -684,7 +729,7 @@ def _merge_expressions(outer_scope: Scope, inner_scope: Scope, alias: str) -> No
 
         expression = expression.unalias()
 
-        is_number = expression.is_number
+        is_number = _is_numeric_literal(expression)
         last = len(columns_to_replace) - 1
 
         group_ordinal = None

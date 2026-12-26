@@ -7,10 +7,10 @@ from collections import Counter
 
 from sqlglot import alias, exp
 from sqlglot.dialects.dialect import AliasPrecedence, Dialect, DialectType, UsingColumnOrder
-from sqlglot.errors import OptimizeError, highlight_sql
+from sqlglot.errors import OptimizeError, ParseError, highlight_sql
 from sqlglot.helper import tsort
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.helpers import is_implicit_group_by_all
+from sqlglot.optimizer.helpers import is_implicit_group_by_all, is_table_pseudocolumn
 from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import (
     Scope,
@@ -38,6 +38,7 @@ def qualify_columns(
     expand_stars: bool = True,
     allow_partial_qualification: bool = False,
     dialect: DialectType = None,
+    max_nodes: int = -1,
 ) -> E:
     """
     Rewrite sqlglot AST to have fully qualified columns.
@@ -85,7 +86,7 @@ def qualify_columns(
         scope_expression = scope.expression
         is_select = isinstance(scope_expression, exp.Select)
 
-        _separate_pseudocolumns(scope, pseudocolumns)
+        _separate_pseudocolumns(scope, dialect)
 
         resolver = Resolver(scope, schema)
 
@@ -100,7 +101,7 @@ def qualify_columns(
             if convert_dots_early:
                 _convert_columns_to_dots(scope, resolver, prefer_projection_aliases=True)
             if expand_forward:
-                _expand_forward_alias_refs(scope, resolver)
+                _expand_forward_alias_refs(scope, resolver, max_nodes)
 
         if dialect.FORCE_EARLY_ALIAS_REF_EXPANSION and expand_alias_refs:
             _expand_alias_refs(
@@ -108,6 +109,7 @@ def qualify_columns(
                 resolver,
                 dialect,
                 expand_only_groupby=dialect.EXPAND_ONLY_GROUP_ALIAS_REF,
+                max_nodes=max_nodes,
             )
 
         if not convert_dots_early:
@@ -135,7 +137,7 @@ def qualify_columns(
 
         # HAVING precedence can depend on positional GROUP BY targets within a star.
         if expand_alias_refs:
-            _expand_alias_refs(scope, resolver, dialect)
+            _expand_alias_refs(scope, resolver, dialect, max_nodes=max_nodes)
 
         if is_select:
             qualify_outputs(scope, dialect=dialect)
@@ -199,7 +201,8 @@ def validate_qualify_columns(expression: E, sql: str | None = None) -> E:
     return expression
 
 
-def _separate_pseudocolumns(scope: Scope, pseudocolumns: set[str]) -> None:
+def _separate_pseudocolumns(scope: Scope, dialect: Dialect) -> None:
+    pseudocolumns = dialect.PSEUDOCOLUMNS
     if not pseudocolumns:
         return
 
@@ -208,12 +211,7 @@ def _separate_pseudocolumns(scope: Scope, pseudocolumns: set[str]) -> None:
 
     for column in scope.columns:
         name = column.name.upper()
-        if name not in pseudocolumns:
-            continue
-
-        if name != "LEVEL" or (
-            isinstance(scope_expression, exp.Select) and scope_expression.args.get("connect")
-        ):
+        if name in pseudocolumns and dialect.pseudocolumn_in_scope(name, column, scope_expression):
             column.replace(exp.Pseudocolumn(**column.args))
             has_pseudocolumns = True
 
@@ -379,7 +377,13 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
     return column_tables, using_columns
 
 
-def _expand_forward_alias_refs(scope: Scope, resolver: Resolver) -> None:
+def _check_max_nodes(size: int, max_nodes: int) -> None:
+    if size > max_nodes:
+        message = f"Maximum number of AST nodes ({max_nodes}) exceeded during alias expansion"
+        raise ParseError.new(message, description=message)
+
+
+def _expand_forward_alias_refs(scope: Scope, resolver: Resolver, max_nodes: int = -1) -> None:
     expression = scope.expression
     if not isinstance(expression, exp.Select) or len(expression.selects) < 2:
         return
@@ -420,24 +424,35 @@ def _expand_forward_alias_refs(scope: Scope, resolver: Resolver) -> None:
         if table:
             column.set("table", table)
 
+    size = sum(1 for _ in expression.walk()) if max_nodes > -1 else 0
     for i in order:
         projection = selects[i]
         for column, target in references.get(i, ()):
             definition = selects[target].this
-            if column is projection.unnest():
+            old = projection if column is projection.unnest() else column
+            if max_nodes > -1:
+                size -= sum(1 for _ in old.walk())
+            if old is projection:
                 # SELECT x, 1 AS x exposes two columns named x.
-                projection.replace(alias(definition, column.this))
+                new = projection.replace(alias(definition, column.this))
             else:
-                replacement = column.replace(exp.paren(definition))
-                simplified = simplify_parens(replacement, resolver.dialect)
-                if simplified is not replacement:
-                    replacement.replace(simplified)
+                new = column.replace(exp.paren(definition))
+                simplified = simplify_parens(new, resolver.dialect)
+                if simplified is not new:
+                    new = new.replace(simplified)
+            if max_nodes > -1:
+                size += sum(1 for _ in new.walk())
+                _check_max_nodes(size, max_nodes)
 
     scope.clear_cache()
 
 
 def _expand_alias_refs(
-    scope: Scope, resolver: Resolver, dialect: Dialect, expand_only_groupby: bool = False
+    scope: Scope,
+    resolver: Resolver,
+    dialect: Dialect,
+    expand_only_groupby: bool = False,
+    max_nodes: int = -1,
 ) -> None:
     """
     Expand references to aliases.
@@ -455,11 +470,12 @@ def _expand_alias_refs(
     group_by_all_has_star = False
     projections = {s.alias_or_name for s in expression.selects}
     replaced = False
+    size = sum(1 for _ in expression.walk()) if max_nodes > -1 else 0
 
     def replace_columns(
         node: exp.Expr | None, resolve_table: bool = False, literal_index: bool = False
     ) -> None:
-        nonlocal replaced
+        nonlocal size, replaced
         is_group_by = isinstance(node, exp.Group)
         is_having = isinstance(node, exp.Having)
         is_qualify = isinstance(node, exp.Qualify)
@@ -534,11 +550,16 @@ def _expand_alias_refs(
                         replaced = True
                 else:
                     replaced = True
+                    if max_nodes > -1:
+                        size -= sum(1 for _ in column.walk())
                     column = column.replace(exp.paren(alias_expr))
                     simplified = simplify_parens(column, dialect)
                     if simplified is not column:
                         column.replace(simplified)
                         column = simplified
+                    if max_nodes > -1:
+                        size += sum(1 for _ in column.walk())
+                        _check_max_nodes(size, max_nodes)
 
                     if resolve_table:
                         # Qualify any unqualified columns inside the spliced alias expression.
@@ -637,11 +658,66 @@ def _expand_alias_refs(
 def _expand_group_by(scope: Scope, dialect: Dialect) -> None:
     expression = scope.expression
     group = expression.args.get("group")
-    if not group:
+    if not group or not dialect.GROUP_BY_POSITIONS:
         return
 
+    if isinstance(expression, exp.Selectable):
+        _expand_nested_positions(scope, expression, group, dialect)
     group.set("expressions", _expand_positional_references(scope, group.expressions, dialect))
     expression.set("group", group)
+
+
+def _expand_nested_positions(
+    scope: Scope, expression: exp.Selectable, group: exp.Group, dialect: Dialect
+) -> None:
+    # Numbers inside ROLLUP, CUBE and GROUPING SETS name projections, e.g. ROLLUP (1) or
+    # GROUPING SETS ((1, 2), ()). Engines disagree on anything less plain, so they are expanded
+    # only when the GROUP BY has no columns of its own and every number names a different column
+    # projection. For example, these are left as they are:
+    #   ROLLUP ((a, 0)): ClickHouse reads the 0 as a value
+    #   ROLLUP (a, 1): DuckDB groups by a and 1 separately, unlike ROLLUP (a, a)
+    def is_number(node: exp.Expr) -> bool:
+        return isinstance(node, exp.Literal) and node.is_int
+
+    def in_grouping(node: exp.Expr) -> bool:
+        parent = node.parent
+        return isinstance(parent, (exp.Rollup, exp.Cube, exp.GroupingSets)) or (
+            isinstance(parent, (exp.Tuple, exp.Paren))
+            and isinstance(parent.parent, exp.GroupingSets)
+        )
+
+    keys = list(group.walk(prune=lambda node: not isinstance(node, GROUPING_CONTAINERS)))
+    if any(isinstance(key, exp.Column) for key in keys):
+        return
+
+    positions = [key for key in keys if is_number(key) and key.parent is not group]
+    if not positions or not all(in_grouping(position) for position in positions):
+        return
+
+    # Every projection up to the last position must be a plain column, since a star or a call
+    # such as DuckDB's COLUMNS(*) can produce several columns and shift the positions after it
+    numbers = {int(key.to_py()) for key in keys if is_number(key)}
+    projections = [select.unalias() for select in expression.selects]
+    if min(numbers) < 1 or max(numbers) > len(projections):
+        return
+
+    columns = projections[: max(numbers)]
+    if not all(isinstance(column, exp.Column) and not column.is_star for column in columns):
+        return
+
+    if len({(columns[n - 1].text("table"), columns[n - 1].name) for n in numbers}) < len(numbers):
+        return
+
+    # Every number, nested or not, goes through the same checks as a plain GROUP BY 1, so that
+    # positions are expanded everywhere or nowhere
+    literals = [key for key in keys if is_number(key)]
+    expanded = _expand_positional_references(scope, literals, dialect)
+    if any(node is literal for node, literal in zip(expanded, literals)):
+        return
+
+    for literal, node in zip(literals, expanded):
+        if literal.parent is not group:
+            literal.replace(node)
 
 
 def _expand_order_by_and_distinct_on(
@@ -968,7 +1044,21 @@ def _convert_columns_to_dots(
                     column_table = None
                     break
 
-                column_table = source_resolver.get_table(root.assert_is(exp.Identifier))
+                identifier = root.assert_is(exp.Identifier)
+                # A PIVOT sees only its input, even if another joined source has the same struct.
+                if (
+                    len(selected_sources) > 1
+                    and scope.pivots
+                    and isinstance(pivot := column.find_ancestor(exp.Pivot, exp.Select), exp.Pivot)
+                    and not pivot.unpivot
+                    and pivot.parent
+                    and (name := pivot.parent.alias_or_name) in selected_sources
+                ):
+                    column_table = source_resolver.get_table(
+                        identifier, {name: source_resolver.get_source_columns(name)}
+                    )
+                else:
+                    column_table = source_resolver.get_table(identifier)
                 if column_table:
                     break
 
@@ -1123,12 +1213,19 @@ def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Ident
     return None
 
 
+def _replace_table_pseudocolumn(scope: Scope, column: exp.Column) -> None:
+    pseudocolumn = exp.Pseudocolumn(**column.args)
+    pseudocolumn.meta["table_pseudocolumn"] = True
+    scope.replace(column, pseudocolumn)
+
+
 def _qualify_columns(
     scope: Scope,
     resolver: Resolver,
     allow_partial_qualification: bool,
 ) -> None:
     """Disambiguate columns, ensuring each column specifies a source"""
+    table_pseudocolumns = resolver.dialect.TABLE_PSEUDOCOLUMNS
     for column in scope.columns:
         column_table = column.table
         column_name = column.name
@@ -1156,13 +1253,15 @@ def _qualify_columns(
             ):
                 continue
             column_name = column.name
-            if (
-                not allow_partial_qualification
-                and source_columns
-                and column_name not in source_columns
-                and "*" not in source_columns
+            if (not allow_partial_qualification or table_pseudocolumns) and (
+                column_name not in source_columns and "*" not in source_columns
             ):
-                raise OptimizeError(f"Unknown column: {column_name}")
+                if isinstance(column_source, exp.Table) and is_table_pseudocolumn(
+                    column, table_pseudocolumns
+                ):
+                    _replace_table_pseudocolumn(scope, column)
+                elif source_columns and not allow_partial_qualification:
+                    raise OptimizeError(f"Unknown column: {column_name}")
 
         if not column_table:
             if scope.pivots and not column.find_ancestor(exp.Pivot):
@@ -1189,6 +1288,25 @@ def _qualify_columns(
 
             if table:
                 column.set("table", table)
+            elif (
+                is_table_pseudocolumn(column, table_pseudocolumns)
+                and "*" not in resolver.all_columns
+            ):
+                if column_name in resolver.all_columns:
+                    raise OptimizeError(f"Ambiguous column '{column_name}'")
+
+                for _, source in scope.selected_sources.values():
+                    if isinstance(source, exp.Table):
+                        # Keep the binding if joins or subqueries are later merged or reordered.
+                        if (
+                            not scope.is_root
+                            or len(scope.selected_sources) > 1
+                            or id(column) not in scope.column_index
+                        ):
+                            alias = source.args.get("alias")
+                            column.set("table", (alias.this if alias else source.this).copy())
+                        _replace_table_pseudocolumn(scope, column)
+                        break
             elif scope.can_be_correlated and resolver.has_unknown_sources:
                 raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
             elif (
@@ -1462,19 +1580,19 @@ def _expand_stars(
                     continue
 
             for name in columns:
-                if name in columns_to_exclude or name in coalesced_columns:
+                if name in columns_to_exclude:
                     continue
                 if ilike_pattern and not re.fullmatch(ilike_pattern, name, re.IGNORECASE):
                     continue
                 if (
                     is_unqualified_star
-                    and name in using_column_tables
-                    and table in using_column_tables[name]
+                    and (using_tables := using_column_tables.get(name))
+                    and table in using_tables
                 ):
+                    if name in coalesced_columns:
+                        continue
                     coalesced_columns.add(name)
-                    # TODO (mypyc): use a separate variable to avoid reusing `tables` (list) with dict type
-                    using_tables = using_column_tables[name]
-                    coalesce_args = [exp.column(name, table=table) for table in using_tables]
+                    coalesce_args = [exp.column(name, table=t) for t in using_tables]
 
                     selection = alias(exp.func("coalesce", *coalesce_args), alias=name, copy=False)
                 else:
@@ -1638,7 +1756,8 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
 
             selection = alias(
                 selection,
-                alias=selection.output_name or f"_col_{i}",
+                alias=selection.output_name
+                or dialect.DEFAULT_PROJECTION_NAMES.get(type(selection), f"_col_{i}"),
                 copy=False,
             )
             if isinstance(source_identifier, exp.Identifier):

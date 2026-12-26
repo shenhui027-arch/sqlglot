@@ -1,9 +1,9 @@
 import time
 import unittest
 from decimal import MAX_EMAX
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from sqlglot import Parser, exp, parse, parse_one
+from sqlglot import MappingSchema, Parser, exp, parse, parse_one, transpile
 from sqlglot.errors import ErrorLevel, ParseError
 from sqlglot.parser import logger as parser_logger
 from tests.helpers import assert_logger_contains
@@ -84,6 +84,24 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_one("")
 
+    def test_parse_with_schema(self):
+        sql = "WITH src AS (SELECT value FROM items) SELECT value FROM src"
+        schema = MappingSchema({"items": {"value": "FLOAT"}}, dialect="snowflake")
+        query = parse_one(sql, dialect="snowflake", into=exp.Select, schema=schema)
+        self.assertEqual(query.sql("snowflake"), sql)
+        self.assertTrue(query.selects[0].is_type(exp.DType.DOUBLE))
+
+        query = parse_one("SELECT missing FROM items", read="snowflake", schema=schema)
+        self.assertEqual(query.sql("snowflake"), "SELECT missing FROM items")
+        self.assertTrue(query.selects[0].is_type(exp.DType.UNKNOWN))
+
+        sql = "SELECT 1 AS n;; SELECT 2 AS n"
+        first, empty, last = parse(sql, schema={})
+        self.assertIsNone(empty)
+        self.assertTrue(first.selects[0].is_type(exp.DType.INT))
+        self.assertTrue(last.selects[0].is_type(exp.DType.INT))
+        self.assertIsNone(parse_one(sql, schema=None).expressions[0].selects[0].type)
+
     def test_parse_into(self):
         self.assertIsInstance(parse_one("(1)", into=exp.Tuple), exp.Tuple)
         self.assertIsInstance(parse_one("(1,)", into=exp.Tuple), exp.Tuple)
@@ -113,6 +131,9 @@ class TestParser(unittest.TestCase):
         )
 
         self.assertIsInstance(parse_one("foo INT NOT NULL", into=exp.ColumnDef), exp.ColumnDef)
+        self.assertEqual(
+            parse_one("foo", into=(exp.From, exp.Identifier)), exp.to_identifier("foo")
+        )
 
     def test_parse_into_error(self):
         expected_message = (
@@ -277,7 +298,7 @@ class TestParser(unittest.TestCase):
             (
                 "snowflake",
                 'SELECT * FROM t MATCH_RECOGNIZE(MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
-                'SELECT * FROM t MATCH_RECOGNIZE ( MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
+                'SELECT * FROM t MATCH_RECOGNIZE (MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
             ),
         ]:
             with self.subTest(f"{dialect}: {sql}"):
@@ -659,6 +680,22 @@ class TestParser(unittest.TestCase):
             parse_one("SELECT * FROM t MATCH_RECOGNIZE(AFTER MATCH SKIP TO LAST", read="snowflake")
 
         self.assertEqual(parse_one("as as", error_level=ErrorLevel.IGNORE).sql(), "AS as")
+
+    def test_parser_recursion_error(self):
+        sql = "SELECT\n  ABS(1)"
+        message = "Maximum recursion depth exceeded while parsing"
+        with patch.dict(Parser.FUNCTIONS, {"ABS": Mock(side_effect=RecursionError)}):
+            for parse_sql in (parse_one, transpile):
+                with self.subTest(parse_sql=parse_sql):
+                    with self.assertRaisesRegex(ParseError, message) as ctx:
+                        parse_sql(sql)
+                    self.assertEqual(ctx.exception.errors[0]["line"], 2)
+
+            with self.assertRaisesRegex(ParseError, message) as ctx:
+                parse_one("ABS(1)", into=(exp.Expr, exp.Identifier), error_level=ErrorLevel.IGNORE)
+            error = ctx.exception.errors[0]
+            self.assertEqual(error["description"], message)
+            self.assertEqual(error["into_expression"], exp.Expr)
 
     def test_space(self):
         self.assertEqual(
@@ -1249,6 +1286,13 @@ class TestParser(unittest.TestCase):
         self.assertEqual(ast.find(exp.Interval).this.sql(), "'71'")
         self.assertEqual(ast.find(exp.Interval).unit.assert_is(exp.Var).sql(), "DAYS")
 
+        for dialect in ("duckdb", "postgres"):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(
+                    parse_one("SELECT INTERVAL '1 day ago' delta", read=dialect).sql(dialect),
+                    "SELECT INTERVAL '1 day ago' AS delta",
+                )
+
         add_ast = parse_one("SELECT INTERVAL '1 day' + '2024-01-01'::date", read="postgres")
         add_expr = add_ast.expressions[0].assert_is(exp.Add)
         add_expr.this.assert_is(exp.Interval)
@@ -1540,7 +1584,12 @@ class TestParser(unittest.TestCase):
         # https://github.com/tobymao/sqlglot/issues/7438
         for dialect in (None, "sqlite", "postgres", "mysql", "duckdb", "bigquery"):
             sql = "SELECT 1 WINDOW a AS (PARTITION BY x)"
-            self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect=dialect), sql)
+            expected = (
+                "SELECT 1 FROM (SELECT 1) WINDOW a AS (PARTITION BY x)"
+                if dialect == "bigquery"
+                else sql
+            )
+            self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect=dialect), expected)
 
         # multiple named windows still work
         self.assertEqual(
@@ -1600,6 +1649,27 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_one("SELECT " + ",".join(f"x={i}" for i in range(100)), max_nodes=5)
         self.assertIsInstance(parse_one("SELECT 1, 2, 3"), exp.Select)
+
+        projections = ["1 AS a0"]
+        projections.extend(f"a{i - 1} + a{i - 1} AS a{i}" for i in range(1, 20))
+        sql = f"SELECT {', '.join(projections)}"
+        with self.assertRaises(ParseError) as ctx:
+            parse_one(sql, read="snowflake", schema={}, max_nodes=1000)
+        self.assertIn("Maximum number of AST nodes", str(ctx.exception))
+
+        # Replacing a column by its definition is counted by its net growth
+        self.assertEqual(
+            parse_one("SELECT 1 AS a, a AS b", schema={}, max_nodes=8).sql(),
+            "SELECT 1 AS a, a AS b",
+        )
+        sql = "SELECT b AS a, 1 + 2 + 3 AS b"
+        self.assertIsInstance(
+            parse_one(sql, read="clickhouse", schema={}, max_nodes=15), exp.Select
+        )
+        for kwargs in ({}, {"into": exp.Select}):
+            with self.assertRaises(ParseError) as ctx:
+                parse_one(sql, read="clickhouse", schema={}, max_nodes=12, **kwargs)
+            self.assertIn("Maximum number of AST nodes", ctx.exception.errors[0]["description"])
 
     def test_describe_followed_by_dot(self):
         # https://github.com/tobymao/sqlglot/issues/8870

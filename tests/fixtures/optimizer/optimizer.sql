@@ -654,6 +654,25 @@ SELECT
 FROM "u" AS "u"
 PIVOT(SUM("u"."f") FOR "u"."h" IN ('x', 'y')) AS "_0";
 
+# title: pivot aggregation with struct field access
+# dialect: databricks
+# execute: false
+SELECT * FROM (SELECT 1 AS y, named_struct('c', 5) AS x, 7 AS z) PIVOT (first(x).c FOR y IN (1));
+SELECT
+  `_1`.`z` AS `z`,
+  `_1`.`1` AS `1`
+FROM (
+  SELECT
+    *
+  FROM (
+    SELECT
+      1 AS `y`,
+      STRUCT(5 AS `c`) AS `x`,
+      7 AS `z`
+  ) AS `_0`
+  PIVOT(FIRST(`_0`.`x`).`c` FOR `y` IN (1))
+) AS `_1`;
+
 # title: selecting all columns from a pivoted CTE source, using alias for the aggregation and generating bigquery
 # execute: false
 # dialect: bigquery
@@ -793,8 +812,8 @@ ORDER BY
 SELECT * FROM produce AS produce(product, q1, q2, q3, q4) UNPIVOT(sales FOR quarter IN (q1, q2, q3, q4));
 SELECT
   `produce`.`product` AS `product`,
-  `produce`.`quarter` AS `quarter`,
-  `produce`.`sales` AS `sales`
+  `produce`.`sales` AS `sales`,
+  `produce`.`quarter` AS `quarter`
 FROM `produce` AS `produce`
 UNPIVOT(`sales` FOR `quarter` IN (`produce`.`q1`, `produce`.`q2`, `produce`.`q3`, `produce`.`q4`)) AS `produce`;
 
@@ -804,9 +823,9 @@ UNPIVOT(`sales` FOR `quarter` IN (`produce`.`q1`, `produce`.`q2`, `produce`.`q3`
 SELECT * FROM produce AS produce(product, q1, q2, q3, q4) UNPIVOT((first_half_sales, second_half_sales) FOR semesters IN ((Q1, Q2) AS 'semester_1', (Q3, Q4) AS 'semester_2'));
 SELECT
   `produce`.`product` AS `product`,
-  `produce`.`semesters` AS `semesters`,
   `produce`.`first_half_sales` AS `first_half_sales`,
-  `produce`.`second_half_sales` AS `second_half_sales`
+  `produce`.`second_half_sales` AS `second_half_sales`,
+  `produce`.`semesters` AS `semesters`
 FROM `produce` AS `produce`
 UNPIVOT((`first_half_sales`, `second_half_sales`) FOR 
   `semesters` IN (
@@ -1451,8 +1470,8 @@ JOIN `date_dim` AS `date_dim`
   ON `cs1`.`cs_ship_date_sk` = `date_dim`.`d_date_sk`
   AND `date_dim`.`d_date` >= '2002-02-01'
   AND (
-    CAST(CAST('2002-02-01' AS DATE) AS TIMESTAMP) + INTERVAL '60' DAYS
-  ) >= CAST(`date_dim`.`d_date` AS TIMESTAMP)
+    CAST('2002-02-01' AS DATE) + INTERVAL '60' DAYS
+  ) >= CAST(`date_dim`.`d_date` AS DATE)
 JOIN `customer_address` AS `customer_address`
   ON `cs1`.`cs_ship_addr_sk` = `customer_address`.`ca_address_sk`
   AND `customer_address`.`ca_state` = 'GA'

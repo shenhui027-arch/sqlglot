@@ -62,8 +62,8 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                 selected_sources: Sources = scope.selected_sources
                 source_positions: dict[str, int] = {}
 
-                # A RIGHT or FULL join null-extends everything joined before it, and an outer WHERE filter
-                # removes those rows, so a source can only be pushed into if no such join comes after it.
+                # A RIGHT or FULL join can supply unmatched rows for everything to its left.
+                # Filtering those inputs can also change which rows a RIGHT SEMI/ANTI join selects.
                 last_null_extending = max(
                     (i for i, join in enumerate(joins) if join.side in ("RIGHT", "FULL")),
                     default=-1,
@@ -91,7 +91,9 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                     # Keep dependency positions even for sources we cannot safely push filters into.
                     source_positions[k] = position
 
-                    if position >= last_null_extending:
+                    if position >= last_null_extending and not _has_nested_right_or_full_join(
+                        parent.this
+                    ):
                         reachable[k] = (node, source)
 
                 selected_sources = reachable
@@ -118,6 +120,16 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                     )
 
     return expression
+
+
+def _has_nested_right_or_full_join(source: exp.Expr) -> bool:
+    # Parenthesized joins attach to the leftmost table or a wrapper, not the outer SELECT.
+    while isinstance(source, (exp.Subquery, exp.Table, exp.Final)):
+        for join in source.args.get("joins") or ():
+            if join.side in ("RIGHT", "FULL"):
+                return True
+        source = source.this
+    return False
 
 
 def pushdown(
@@ -254,7 +266,8 @@ def nodes_for_predicate(
     scope_ref_count: Mapping[int, int],
 ) -> dict[str, exp.Expr]:
     nodes: dict[str, exp.Expr] = {}
-    tables = exp.column_table_names(predicate)
+    columns = list(predicate.find_all(exp.Column))
+    tables = {c.table for c in columns if c.table}
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)
 
     for table in sorted(tables):
@@ -293,24 +306,35 @@ def nodes_for_predicate(
 
         if isinstance(node, exp.Select) and len(tables) == 1:
             distinct = node.args.get("distinct")
-            has_window_or_srf = any(
-                find_in_scope(select, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
-                for select in node.selects
-            )
             # we can't push down predicates to select statements if they are referenced in
             # multiple places.
             if (
                 not node.args.get("group")
                 and scope_ref_count[id(source)] < 2
-                and not has_window_or_srf
                 # These clauses select rows before the outer predicate runs
                 and not node.args.get("limit")
                 and not node.args.get("offset")
                 and not node.args.get("qualify")
                 and not (distinct and distinct.args.get("on"))
+                and _projections_allow_pushdown(node, {c.name for c in columns})
             ):
                 nodes[table] = node
     return nodes
+
+
+def _projections_allow_pushdown(select: exp.Select, referenced: set[str]) -> bool:
+    seen = set()
+    for projection in select.selects:
+        if find_in_scope(projection, exp.Window, *exp.SET_RETURNING_FUNCTIONS):
+            return False
+
+        name = projection.alias_or_name
+        if name in referenced:
+            # Substitution needs a unique output and would evaluate its expression again.
+            if name in seen or projection.find(*exp.NONDETERMINISTIC_FUNCTIONS):
+                return False
+            seen.add(name)
+    return True
 
 
 def _is_scalar_aggregate(select: exp.Select) -> bool:

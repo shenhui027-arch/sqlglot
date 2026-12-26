@@ -1,5 +1,7 @@
 from sqlglot import exp, ErrorLevel, UnsupportedError, ParseError, parse, parse_one
 from tests.dialects.test_dialect import Validator
+from sqlglot.errors import OptimizeError
+from sqlglot.optimizer import optimize
 from sqlglot.optimizer.qualify import qualify
 
 
@@ -227,6 +229,15 @@ class TestOracle(Validator):
                     ("bigquery", "hive", "spark2", "spark", "databricks"), expected
                 ),
             )
+
+    def test_timestamp_with_local_time_zone(self):
+        self.validate_identity("CAST(NULL AS TIMESTAMP WITH LOCAL TIME ZONE)")
+        with_precision = "CAST(NULL AS TIMESTAMP(3) WITH LOCAL TIME ZONE)"
+        self.validate_all(
+            with_precision,
+            read={"snowflake": "CAST(NULL AS TIMESTAMP_LTZ(3))"},
+            write={"oracle": with_precision},
+        )
 
     def test_oracle(self):
         self.validate_identity("SELECT top, x FROM t")
@@ -839,6 +850,40 @@ FROM XMLTABLE(
         )
 
     def test_match_recognize(self):
+        clause = "MATCH_RECOGNIZE (PARTITION BY x ORDER BY y PATTERN (A+) DEFINE A AS y > 0)"
+
+        self.validate_identity(f"SELECT * FROM a o {clause} m JOIN b ON m.x = b.x")
+        self.validate_identity(f"SELECT * FROM (a {clause} m)")
+        self.validate_identity(f"SELECT * FROM (a {clause} m JOIN b ON m.x = b.x)")
+        self.validate_identity(f"SELECT * FROM (SELECT x, y FROM a WHERE y > 1) s {clause} m")
+        self.validate_identity(
+            f"SELECT * FROM LATERAL (SELECT 1 AS x FROM dual) v CROSS JOIN b {clause}"
+        )
+
+        self.validate_identity(f"SELECT * FROM c CROSS JOIN a {clause} m")
+        self.validate_identity(f"SELECT * FROM (c CROSS JOIN a) {clause} m")
+
+        values = "(VALUES (1, 1), (1, 2)) v(g, h)"
+        match = "MATCH_RECOGNIZE (PARTITION BY g ORDER BY h MEASURES COUNT(*) AS n PATTERN (A+) DEFINE A AS h > 0 AND k = 1)"
+        query = self.validate_identity(
+            f"WITH c AS (SELECT 1 AS k FROM dual) SELECT * FROM {values} CROSS JOIN c {match}"
+        )
+        self.assertEqual(query.args["from_"].this.this.args["joins"][0].this.name, "c")
+
+        query = self.validate_identity(
+            f"WITH c AS (SELECT 1 AS k FROM dual) SELECT * FROM dual d, {values} CROSS JOIN c {match}"
+        )
+        self.assertEqual(query.args["joins"][0].this.this.args["joins"][0].this.name, "c")
+
+        self.validate_identity(f"SELECT * FROM a JOIN b {clause} m ON a.x = m.x")
+        self.validate_identity(f"SELECT * FROM a JOIN b {clause} m USING (x)")
+        self.validate_identity(
+            "WITH c AS (SELECT 1 AS k FROM dual) SELECT * FROM c JOIN (VALUES (1, 1), (1, 2)) AS v(g, h) "
+            "MATCH_RECOGNIZE (PARTITION BY g ORDER BY h MEASURES COUNT(*) AS n PATTERN (A+) DEFINE A AS h > 0) m ON c.k = m.g"
+        )
+        self.validate_identity(f"SELECT * FROM a {clause} m, b {clause} n")
+        self.validate_identity(f"SELECT * FROM c CROSS JOIN (a {clause} m)")
+
         self.validate_identity(
             """SELECT
   *
@@ -1356,6 +1401,103 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
         self.assertEqual(
             qualified.sql(dialect="oracle"),
             'WITH "T" AS (SELECT 1 AS "COL") SELECT "T"."COL" AS "COL", ROWID AS "ROWID" FROM "T" "T" WHERE ROWNUM = 1',
+        )
+
+        schema = {"dual": {"dummy": "VARCHAR"}}
+        ast = self.validate_identity("SELECT dummy, ORA_ROWSCN FROM dual WHERE ORA_ROWSCN > 0")
+        self.assertEqual(
+            qualify(ast, schema=schema, dialect="oracle").sql("oracle"),
+            'SELECT "DUAL"."DUMMY" AS "DUMMY", ORA_ROWSCN AS "ORA_ROWSCN" '
+            'FROM "DUAL" "DUAL" WHERE ORA_ROWSCN > 0',
+        )
+
+        for connect in ("", " CONNECT BY LEVEL <= 1"):
+            with self.subTest(connect=connect):
+                ast = self.validate_identity(
+                    'SELECT h.CONNECT_BY_ISLEAF, "CONNECT_BY_ISCYCLE" FROM ('
+                    "SELECT CONNECT_BY_ISLEAF, CONNECT_BY_ISCYCLE FROM dual "
+                    f"CONNECT BY NOCYCLE PRIOR dummy = dummy) h{connect}"
+                )
+                self.assertEqual(
+                    qualify(ast, schema=schema, dialect="oracle").sql("oracle"),
+                    'SELECT "H"."CONNECT_BY_ISLEAF" AS "CONNECT_BY_ISLEAF", '
+                    '"H"."CONNECT_BY_ISCYCLE" AS "CONNECT_BY_ISCYCLE" FROM ('
+                    'SELECT CONNECT_BY_ISLEAF AS "CONNECT_BY_ISLEAF", '
+                    'CONNECT_BY_ISCYCLE AS "CONNECT_BY_ISCYCLE" FROM "DUAL" "DUAL" '
+                    f'CONNECT BY NOCYCLE PRIOR "DUAL"."DUMMY" = "DUAL"."DUMMY") "H"{connect}',
+                )
+
+    def test_ora_rowscn_source(self):
+        schema = {"dual": {"dummy": "VARCHAR"}}
+        for sql in (
+            'SELECT h."ORA_ROWSCN" FROM (SELECT 1 AS "ORA_ROWSCN" FROM dual) h',
+            'WITH h("ORA_ROWSCN") AS (SELECT 1 FROM dual) SELECT "ORA_ROWSCN" FROM h',
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(
+                    optimize(sql, schema=schema, dialect="oracle").sql("oracle"),
+                    'SELECT 1 AS "ORA_ROWSCN" FROM "DUAL" "DUAL"',
+                )
+
+        ast = self.validate_identity(
+            'SELECT d."ORA_ROWSCN", h."ORA_ROWSCN" FROM dual d '
+            'CROSS JOIN (SELECT 1 AS "ORA_ROWSCN" FROM dual) h'
+        )
+        qualified = qualify(ast, schema=schema, dialect="oracle", isolate_tables=True)
+        self.assertIsInstance(qualified.selects[0].this, exp.Pseudocolumn)
+        self.assertIs(type(qualified.selects[1].this), exp.Column)
+
+        ast = self.validate_identity(
+            'SELECT (SELECT h."ORA_ROWSCN" FROM dual) AS scn '
+            'FROM (SELECT 7 AS "ORA_ROWSCN" FROM dual) h'
+        )
+        self.assertEqual(
+            optimize(ast, schema=schema, dialect="oracle").sql("oracle"),
+            'SELECT (SELECT 7 AS "ORA_ROWSCN" FROM "DUAL" "DUAL") AS "SCN" FROM "DUAL" "DUAL_2"',
+        )
+
+        sql = "SELECT (SELECT ORA_ROWSCN FROM (SELECT dummy FROM dual) v) AS scn FROM dual h"
+        optimized = optimize(sql, schema=schema, dialect="oracle")
+        self.assertEqual(optimized.find(exp.Pseudocolumn).table, "H")
+
+        for sql in (
+            "SELECT h.ORA_ROWSCN FROM (SELECT dummy FROM dual) h",
+            "SELECT ORA_ROWSCN FROM (SELECT 1 AS ORA_ROWSCN FROM dual) a "
+            "CROSS JOIN (SELECT 2 AS ORA_ROWSCN FROM dual) b CROSS JOIN dual d",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(OptimizeError):
+                optimize(sql, schema=schema, dialect="oracle")
+
+    def test_merge_ora_rowscn(self):
+        schema = {"x": {"k": "INT"}, "y": {"k": "INT"}}
+        for sql, expected in (
+            (
+                "SELECT h.scn FROM x d CROSS JOIN (SELECT d.ORA_ROWSCN AS scn FROM y d) h",
+                'SELECT D_2.ORA_ROWSCN AS "SCN" FROM "X" "D" CROSS JOIN "Y" "D_2"',
+            ),
+            (
+                "SELECT h.scn FROM x a CROSS JOIN (SELECT ORA_ROWSCN AS scn FROM y b) h",
+                'SELECT B.ORA_ROWSCN AS "SCN" FROM "X" "A" CROSS JOIN "Y" "B"',
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(
+                    optimize(sql, schema=schema, dialect="oracle").sql("oracle"), expected
+                )
+
+    def test_user_and_uid(self):
+        self.validate_all(
+            "SELECT USER, UID",
+            read={"redshift": "SELECT CURRENT_USER, CURRENT_USER_ID"},
+            write={"redshift": "SELECT CURRENT_USER, CURRENT_USER_ID"},
+        )
+        ast = self.validate_identity(
+            'SELECT "USER", "UID", current_user FROM (SELECT USER, UID, 1 AS current_user FROM dual) t'
+        )
+        self.assertEqual(
+            qualify(ast, dialect="oracle").sql("oracle"),
+            'SELECT "T"."USER" AS "USER", "T"."UID" AS "UID", "T"."CURRENT_USER" AS "CURRENT_USER" '
+            'FROM (SELECT USER AS "USER", UID AS "UID", 1 AS "CURRENT_USER" FROM "DUAL" "DUAL") "T"',
         )
 
     def test_chr(self):

@@ -1068,8 +1068,8 @@ class TestOptimizer(unittest.TestCase):
                 dialect="bigquery",
             ).sql(dialect="bigquery"),
             "WITH `produce` AS (SELECT 'Kale' AS `product`, 51 AS `q1`, 23 AS `q2`) "
-            "SELECT `produce`.`product` AS `product`, `produce`.`quarter` AS `quarter`, "
-            "`produce`.`sales` AS `sales` FROM `produce` AS `produce` "
+            "SELECT `produce`.`product` AS `product`, `produce`.`sales` AS `sales`, "
+            "`produce`.`quarter` AS `quarter` FROM `produce` AS `produce` "
             "UNPIVOT(`sales` FOR `quarter` IN (`produce`.`q1`, `produce`.`q2`)) AS `produce`",
         )
 
@@ -1096,8 +1096,8 @@ class TestOptimizer(unittest.TestCase):
                 dialect="bigquery",
             ).sql(dialect="bigquery"),
             "WITH `produce` AS (SELECT 'Kale' AS `product`, 51 AS `q1`, 23 AS `q2`, 45 AS `q3`, 3 AS `q4`) "
-            "SELECT `produce`.`product` AS `product`, `produce`.`semesters` AS `semesters`, "
-            "`produce`.`first_half` AS `first_half`, `produce`.`second_half` AS `second_half` "
+            "SELECT `produce`.`product` AS `product`, `produce`.`first_half` AS `first_half`, "
+            "`produce`.`second_half` AS `second_half`, `produce`.`semesters` AS `semesters` "
             "FROM `produce` AS `produce` UNPIVOT((`first_half`, `second_half`) FOR `semesters` "
             "IN ((`produce`.`q1`, `produce`.`q2`) AS 'h1', (`produce`.`q3`, `produce`.`q4`) AS 'h2')) AS `produce`",
         )
@@ -1616,6 +1616,19 @@ class TestOptimizer(unittest.TestCase):
                     .this.sql("bigquery"),
                 )
 
+    def test_clickhouse_order_by_positive_ordinal(self):
+        def optimized(order_by):
+            return optimizer.optimize(
+                f"SELECT s.b FROM (SELECT a, b FROM t ORDER BY {order_by} LIMIT 1) AS s",
+                schema={"t": {"a": "Int32", "b": "Int32"}},
+                dialect="clickhouse",
+            )
+
+        expected = optimized("a")
+        for ordinal in ("+1", "+(1)", "(+1)"):
+            with self.subTest(ordinal=ordinal):
+                self.assertEqual(optimized(ordinal), expected)
+
     def test_qualify_positional_references_types(self):
         schema = MappingSchema({"t": {"s": "STRUCT<x INT64>"}}, dialect="bigquery")
 
@@ -2096,6 +2109,15 @@ class TestOptimizer(unittest.TestCase):
         schema = MappingSchema(self.schema, {"x": {"a"}, "y": {"b"}, "z": {"b"}})
         self.check_file("qualify_columns__with_invisible", qualify_columns, schema=schema)
 
+    def test_qualify_columns_keeps_nested_positions_after_unexpanded_star(self):
+        # Without a schema, t.* can't be counted, so the positions after it can't be resolved
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one("SELECT t.*, t.a AS z FROM t GROUP BY ROLLUP (1, 2)"), identify=False
+            ).sql(),
+            "SELECT t.*, t.a AS z FROM t AS t GROUP BY ROLLUP (1, 2)",
+        )
+
     def test_pushdown_cte_alias_columns(self):
         self.check_file(
             "pushdown_cte_alias_columns",
@@ -2338,6 +2360,146 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         self.assertEqual(connection.execute(sql).fetchone(), (0,))
         self.assertEqual(connection.execute(optimized).fetchone(), (0,))
 
+    def test_simplify_interval_addition_without_types(self):
+        sql = "SELECT d + (i + i) FROM (VALUES (DATE '2024-01-31', INTERVAL 1 MONTH)) AS t(d, i)"
+        simplified = optimizer.simplify.simplify(parse_one(sql, read="duckdb")).sql("duckdb")
+        self.assertEqual(
+            self.conn.execute(simplified).fetchall(), self.conn.execute(sql).fetchall()
+        )
+
+    def test_simplify_date_interval_without_types(self):
+        for dialect, sql, expected in (
+            (
+                "duckdb",
+                "DATE '2024-01-31' + INTERVAL 12 HOUR",
+                "CAST('2024-01-31 12:00:00' AS TIMESTAMP)",
+            ),
+            (
+                "duckdb",
+                "INTERVAL 1 MINUTE + DATE '2024-01-31'",
+                "CAST('2024-01-31 00:01:00' AS TIMESTAMP)",
+            ),
+            ("duckdb", "DATE '2024-01-31' - INTERVAL 24 HOUR", "CAST('2024-01-30' AS TIMESTAMP)"),
+            (
+                "mysql",
+                "DATE_SUB(DATE '2024-01-31', INTERVAL 1 SECOND)",
+                "CAST('2024-01-30 23:59:59' AS DATETIME)",
+            ),
+            (
+                "mysql",
+                "DATE_ADD(DATE '2024-01-31', INTERVAL 1 MICROSECOND)",
+                "DATE_ADD(CAST('2024-01-31' AS DATE), INTERVAL '1' MICROSECOND)",
+            ),
+            (
+                "snowflake",
+                "DATEADD(HOUR, 12, TO_DATE('2024-01-31'))",
+                "CAST('2024-01-31 12:00:00' AS TIMESTAMPNTZ)",
+            ),
+        ):
+            with self.subTest(dialect=dialect, sql=sql):
+                simplified = optimizer.simplify.simplify(
+                    parse_one(sql, read=dialect), dialect=dialect
+                )
+                self.assertEqual(simplified.sql(dialect), expected)
+
+        sql = (
+            "SELECT ts FROM (VALUES (TIMESTAMP '2024-01-31 06:00:00'), "
+            "(TIMESTAMP '2024-01-31 18:00:00')) AS t(ts) "
+            "WHERE ts < DATE '2024-01-31' + INTERVAL 12 HOUR"
+        )
+        optimized = optimizer.optimize(sql, dialect="duckdb").sql("duckdb")
+        self.assertEqual(self.conn.execute(optimized).fetchall(), self.conn.execute(sql).fetchall())
+
+    def test_duckdb_timestamp_precision_in_interval_arithmetic(self):
+        sql = """
+            SELECT
+                TIMESTAMP_MS '2024-01-31 00:00:00.123456' + INTERVAL '0' SECOND,
+                TIMESTAMP_S '2024-01-31 00:00:00.123456' + INTERVAL '0' SECOND,
+                TIMESTAMP_NS '2024-01-31 00:00:00.123456' + INTERVAL '0' SECOND,
+                INTERVAL '1' MILLISECOND + TIMESTAMP_S '2024-01-31 00:00:00.123456'
+        """
+        expected = self.conn.sql(sql)
+        for rewrite in (optimizer.simplify.simplify, optimizer.optimize):
+            with self.subTest(rewrite=rewrite.__name__):
+                result = rewrite(parse_one(sql, dialect="duckdb"), dialect="duckdb")
+                actual = self.conn.sql(result.sql("duckdb"))
+                self.assertEqual(actual.types, expected.types)
+                self.assertEqual(actual.fetchall(), expected.fetchall())
+
+    def test_date_interval_dialects(self):
+        day = "DATE '2024-01-31'"
+        local_date = "CAST(TIMESTAMPTZ '2024-01-31 23:00:00-05:00' AS DATE)"
+        rounded_ts = "TIMESTAMP(0) '2024-01-31 23:59:59.9'"
+        for dialect, sql, expected in (
+            ("duckdb", f"{local_date} + INTERVAL '0' DAY", None),
+            ("postgres", f"INTERVAL '1' DAY + {local_date}", None),
+            ("postgres", f"CAST({rounded_ts} AS DATE) + INTERVAL '0' DAY", None),
+            ("postgres", f"{rounded_ts} + INTERVAL '100 millisecond'", None),
+            ("presto", f"{day} + INTERVAL '24' HOUR", "DATE '2024-02-01'"),
+            ("trino", f"INTERVAL '-48' HOUR + {day}", "DATE '2024-01-29'"),
+            ("presto", f"{day} - INTERVAL '1440' MINUTE", "DATE '2024-01-30'"),
+            ("trino", f"{day} + INTERVAL '86400' SECOND", "DATE '2024-02-01'"),
+            ("presto", f"{day} + INTERVAL '0' HOUR", day),
+            ("presto", f"{day} + INTERVAL '25' HOUR", None),
+            ("trino", f"{day} - INTERVAL '1439' MINUTE", None),
+            ("presto", f"DATE_ADD('hour', 24, {day})", None),
+            ("tsql", "DATEADD(HOUR, 24, CAST('2024-01-31' AS DATE))", None),
+            ("spark2", f"{day} + INTERVAL 25 HOUR", None),
+            ("dremio", f"{day} + INTERVAL '1' HOUR", None),
+            ("spark", "DATE '2024-03-10' + INTERVAL 12 HOUR", None),
+            ("databricks", "DATE '2024-03-10' + INTERVAL 12 HOUR", None),
+            ("clickhouse", "DATE '2024-03-10' + INTERVAL 12 HOUR", None),
+            ("bigquery", f"{day} + INTERVAL 1 DAY", "DATETIME '2024-02-01'"),
+            ("bigquery", f"DATE_ADD({day}, INTERVAL 1 DAY)", "DATE '2024-02-01'"),
+            ("bigquery", f"DATE_ADD({day}, INTERVAL 24 HOUR)", None),
+            ("hive", f"{day} + INTERVAL '1' DAY", "TIMESTAMP '2024-02-01'"),
+            ("drill", f"{day} + INTERVAL '1' DAY", "TIMESTAMP '2024-02-01'"),
+            ("starrocks", f"{day} + INTERVAL 1 DAY", "CAST('2024-02-01' AS DATETIME)"),
+            ("starrocks", f"DATE_SUB({day}, INTERVAL 1 DAY)", "CAST('2024-01-30' AS DATETIME)"),
+            (
+                "mysql",
+                "DATE_ADD(CAST('2024-01-31 00:00:00.123' AS DATETIME(3)), INTERVAL 1 MICROSECOND)",
+                None,
+            ),
+        ):
+            with self.subTest(dialect=dialect, sql=sql):
+                expr = parse_one(sql, read=dialect)
+                want = parse_one(expected, read=dialect) if expected is not None else expr
+                simplified = optimizer.simplify.simplify(expr.copy(), dialect=dialect)
+                optimized = optimizer.optimize(exp.select(expr.copy()), dialect=dialect)
+                self.assertEqual(simplified.sql(dialect), want.sql(dialect))
+                self.assertEqual(optimized.selects[0].unalias().sql(dialect), want.sql(dialect))
+
+    def test_date_interval_column(self):
+        sql = "SELECT DATE '2024-01-31' + t.i FROM t"
+        for dialect, expected in (
+            ("spark", exp.DType.UNKNOWN),
+            ("presto", exp.DType.DATE),
+            ("bigquery", exp.DType.TIMESTAMP),
+        ):
+            with self.subTest(dialect=dialect):
+                result = optimizer.optimize(sql, dialect=dialect, schema={"t": {"i": "INTERVAL"}})
+                self.assertTrue(result.find(exp.Add).is_type(expected))
+
+        sql = (
+            "WITH t AS (SELECT INTERVAL 1 MONTH AS i) "
+            "SELECT CAST(DATE '2024-01-31' + i AS TIMESTAMP) FROM t"
+        )
+        result = optimizer.optimize(sql, dialect="spark")
+        self.assertIsInstance(result.selects[0].unalias(), exp.Cast)
+
+    def test_presto_date_interval_predicate(self):
+        sql = "SELECT d FROM t WHERE d + INTERVAL '1' HOUR = TIMESTAMP '2024-01-31 01:00:00'"
+        optimized = optimizer.optimize(sql, schema={"t": {"d": "DATE"}}, dialect="presto")
+        self.assertIsInstance(optimized.find(exp.Where).this.left, exp.Add)
+
+        sql = "SELECT d FROM t WHERE d + INTERVAL '1440' MINUTE = DATE '2024-02-01'"
+        optimized = optimizer.optimize(sql, schema={"t": {"d": "DATE"}}, dialect="presto")
+        self.assertEqual(
+            optimized.find(exp.Where).sql("presto"),
+            """WHERE "t"."d" = CAST('2024-01-31' AS DATE)""",
+        )
+
     def test_simplify_temporal_comparison_without_types(self):
         expr = parse_one("TO_DATE('2024-02-01') < TO_DATE('2024-02-02')", read="databricks")
         self.assertEqual(optimizer.simplify.simplify(expr.copy(), dialect="databricks"), expr)
@@ -2400,6 +2562,36 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
     def test_unnest_subqueries(self):
         self.check_file("unnest_subqueries", optimizer.unnest_subqueries.unnest_subqueries)
+
+    def test_unnest_trino_group_by_auto(self):
+        for query in (
+            "SELECT x.a, (SELECT COUNT(*) AS n FROM y WHERE y.b = x.a GROUP BY AUTO) FROM x",
+            "SELECT x.a FROM x WHERE EXISTS (SELECT COUNT(*) FROM y WHERE y.b = x.a GROUP BY ALL y.b, AUTO)",
+        ):
+            with self.subTest(query):
+                expression = parse_one(query, dialect="trino")
+                self.assertEqual(
+                    optimizer.unnest_subqueries.unnest_subqueries(expression.copy()), expression
+                )
+
+    def test_unnest_scalar_cardinality(self):
+        sql = "SELECT (SELECT y.b FROM y) + 1 AS c, RANK() OVER (ORDER BY x.a) AS r FROM x ORDER BY x.a"
+        rewritten = optimizer.optimize(sql, dialect="sqlite", schema=self.schema).sql("sqlite")
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(
+            "CREATE TABLE x(a INT); INSERT INTO x VALUES (1), (2); CREATE TABLE y(b INT)"
+        )
+        for values, expected in (
+            ([], [(None, 1), (None, 2)]),
+            ([(None,)], [(None, 1), (None, 2)]),
+            ([(4,), (4,)], [(5, 1), (5, 2)]),
+        ):
+            with self.subTest(values=values):
+                conn.execute("DELETE FROM y")
+                conn.executemany("INSERT INTO y VALUES (?)", values)
+                self.assertEqual(conn.execute(sql).fetchall(), expected)
+                self.assertEqual(conn.execute(rewritten).fetchall(), expected)
 
     def test_unnest_case_when_where(self):
         for condition in (
@@ -3546,6 +3738,14 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         ast = parse_one("SELECT IF(a IN UNNEST(b), 1, 0) AS c FROM t", dialect="bigquery")
         self.assertEqual(build_scope(ast).columns, [exp.column("a"), exp.column("b")])
 
+        ast = parse_one(
+            "SELECT a FROM x WHERE a IN UNNEST((SELECT ARRAY_AGG(b) FROM y))", dialect="bigquery"
+        )
+        self.assertEqual(
+            [[table.name for table in scope.tables] for scope in traverse_scope(ast)],
+            [["y"], ["x"]],
+        )
+
         many_unions = parse_one(" UNION ALL ".join(["SELECT x FROM t"] * 10000))
         scopes_using_traverse = list(build_scope(many_unions).traverse())
         scopes_using_traverse_scope = traverse_scope(many_unions)
@@ -3843,6 +4043,38 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             annotate_types(exp.Literal.number(f"1E{MAX_EMAX + 1}")).type,
             exp.DataType.build("DOUBLE"),
         )
+
+    def test_mysql_family_integer_overflow(self):
+        # Rejected literals have no result type. For DECIMAL results, only the base
+        # type is inferred until parameterized decimal coercion is supported.
+        for dialect, sql, expected in (
+            ("mysql", str(2**64), exp.DType.DECIMAL),
+            ("singlestore", str(2**64), exp.DType.DECIMAL),
+            ("mysql", "-9223372036854775809", exp.DType.DECIMAL),
+            ("singlestore", "-9223372036854775809", exp.DType.DECIMAL),
+            ("mysql", "-(9223372036854775809)", exp.DType.DECIMAL),
+            ("singlestore", "-(9223372036854775809)", exp.DType.BIGINT),
+            ("mysql", "-(-2147483648)", exp.DType.DECIMAL),
+            ("mysql", "-(-0)", exp.DType.BIGINT),
+            ("doris", str(2**127), exp.DType.UNKNOWN),
+            ("starrocks", str(2**127), exp.DType.UNKNOWN),
+            ("starrocks", str(2**127 + 1), exp.DType.DECIMAL),
+            ("starrocks", f"-(-{2**127})", exp.DType.UNKNOWN),
+        ):
+            with self.subTest(dialect=dialect, sql=sql):
+                result = annotate_types(parse_one(sql, dialect=dialect), dialect=dialect)
+                self.assertTrue(result.is_type(expected), result.type)
+
+    def test_date_interval_custom_coercions(self):
+        coercions = TypeAnnotator.BINARY_COERCIONS.copy()
+        schema = MappingSchema(dialect="mysql")
+        expr = parse_one("DATE '2024-01-31' + INTERVAL 1 HOUR", dialect="mysql")
+        annotator = TypeAnnotator(schema, binary_coercions=coercions)
+        self.assertTrue(annotator.annotate(expr.copy()).is_type(exp.DType.DATETIME))
+
+        coercions[(exp.DType.DATE, exp.DType.INTERVAL)] = lambda l, r: exp.DType.TIMESTAMP
+        annotator = TypeAnnotator(schema, binary_coercions=coercions)
+        self.assertTrue(annotator.annotate(expr).is_type(exp.DType.TIMESTAMP))
 
     def test_annotate_types_reuse(self):
         annotator = TypeAnnotator(MappingSchema())
@@ -4180,6 +4412,32 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         self.assertEqual(expressions[0].type.this, exp.DataType.Type.DOUBLE)
         self.assertEqual(expressions[0].this.type.this, exp.DataType.Type.DOUBLE)
         self.assertEqual(expressions[1].type.this, exp.DataType.Type.DECIMAL)
+
+    def test_duckdb_subscript_values(self):
+        sql = """
+            WITH t AS (
+                SELECT CAST('[10,20]' AS JSON) AS j,
+                       CAST('{"Foo":[10,20]}' AS JSON) AS obj,
+                       [10,20] AS xs, 1 AS i
+            )
+            SELECT CAST(j[0] AS INT), CAST((obj.Foo)[0] AS INT), xs[i] FROM t
+        """
+        optimized = optimizer.optimize(sql, dialect="duckdb").sql("duckdb")
+        self.assertEqual(self.conn.execute(optimized).fetchall(), [(10, 10, 10)])
+
+    def test_snowflake_parsed_json_array_subscript_values(self):
+        sql = """
+            WITH t AS (SELECT ARRAY_CONSTRUCT(PARSE_JSON('[10,20]')) AS a)
+            SELECT
+              a[0][0]::INT,
+              ARRAY_CONSTRUCT(PARSE_JSON('[10,20]'), NULL)[0][0]::INT,
+              ARRAY_CONSTRUCT(ARRAY_CONSTRUCT(10, 20))[0][0]::INT,
+              ARRAY_CONSTRUCT(ARRAY_CONSTRUCT(PARSE_JSON('[10,20]')))[0][0][0]::INT
+            FROM t
+        """
+        query = qualify(parse_one(sql, read="snowflake"), dialect="snowflake")
+        duckdb_sql = annotate_types(query, dialect="snowflake").sql("duckdb")
+        self.assertEqual(self.conn.execute(duckdb_sql).fetchall(), [(10, 10, 10, 10)])
 
     def test_bracket_annotation(self):
         expression = annotate_types(parse_one("SELECT A[:]")).expressions[0]
@@ -5564,6 +5822,139 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         annotated = annotate_types(qualified_query, schema=ch_schema, dialect="clickhouse")
         assert annotated.selects[0].meta.get("nonnull") is True
         assert annotated.selects[1].meta.get("nonnull") is None
+
+    def test_outer_join_column_nullability(self):
+        nonnull = exp.DataType.build("INT", nullable=False)
+        schema = {table: {"x": nonnull} for table in ("a", "b", "c")}
+        for sql, expected in (
+            ("SELECT a.x, b.x FROM a JOIN b ON TRUE", (True, True)),
+            ("SELECT a.x, b.x FROM a CROSS JOIN b", (True, True)),
+            ("SELECT a.x FROM a LEFT SEMI JOIN b ON a.x = b.x", (True,)),
+            ("SELECT a.x, b.x FROM a LEFT JOIN a AS b ON TRUE", (True, None)),
+            ("SELECT a.x, b.x FROM a RIGHT JOIN b ON TRUE", (None, True)),
+            ("SELECT a.x, b.x FROM a FULL OUTER JOIN b ON TRUE", (None, None)),
+            ("SELECT a.x, b.x FROM a POSITIONAL JOIN b", (None, None)),
+            ("SELECT a.x, b.x, c.x FROM a RIGHT JOIN b ON TRUE JOIN c ON TRUE", (None, True, True)),
+            (
+                "SELECT a.x, b.x, c.x FROM a JOIN (b RIGHT JOIN c ON TRUE) ON TRUE",
+                (True, None, True),
+            ),
+            (
+                "SELECT a.x, b.x, c.x FROM a LEFT JOIN (b JOIN c ON TRUE) ON TRUE",
+                (True, None, None),
+            ),
+            (
+                "SELECT a.x, b.x, c.x FROM (a JOIN b ON TRUE) RIGHT JOIN c ON TRUE",
+                (None, None, True),
+            ),
+            ("SELECT q.x FROM (SELECT b.x AS x FROM a LEFT JOIN b ON TRUE) AS q", (None,)),
+            (
+                "WITH q AS (SELECT b.x AS x FROM b) "
+                "SELECT (SELECT q.x), (SELECT q.x FROM q) FROM a LEFT JOIN q ON TRUE",
+                (None, True),
+            ),
+        ):
+            with self.subTest(sql=sql):
+                query = annotate_types(parse_one(sql, dialect="duckdb"), schema=schema)
+                columns = [projection.find(exp.Column) for projection in query.selects]
+                self.assertEqual(tuple(col.meta_get("nonnull") for col in columns), expected)
+                for col, flag in zip(columns, expected):
+                    self.assertTrue(col.is_type(exp.DType.INT))
+                    self.assertIs(col.type.args.get("nullable"), False if flag else None)
+
+        self.assertIs(nonnull.args.get("nullable"), False)
+
+    def test_reannotate_outer_join(self):
+        schema = {"t": {"x": exp.DataType.build("INT", nullable=False)}}
+        query = parse_one("SELECT NOT b.x = 1 FROM t AS a JOIN t AS b ON TRUE")
+        predicate = query.selects[0]
+        annotate_types(query, schema=schema)
+        self.assertIs(predicate.meta_get("nonnull"), True)
+        query.args["joins"][0].set("side", "LEFT")
+        annotate_types(query, schema=schema)
+        self.assertIsNone(predicate.meta_get("nonnull"))
+        self.assertIsNone(predicate.this.meta_get("nonnull"))
+        self.assertIsNone(predicate.find(exp.Column).meta_get("nonnull"))
+
+    def test_projected_nullability(self):
+        nonnull = exp.DataType.build("DECIMAL(10, 0)", nullable=False)
+        schema = {"t": {"a": nonnull}}
+        for projection, expected in (
+            ("SELECT t.a AS v FROM t", True),
+            ("SELECT NULLIF(t.a, t.a) AS v FROM t", None),
+            ("SELECT t.a AS v FROM t UNION ALL SELECT t.a AS v FROM t", None),
+        ):
+            with self.subTest(projection=projection):
+                query = qualify(
+                    parse_one(f"WITH q AS ({projection}) SELECT q.v, q FROM q", dialect="duckdb"),
+                    schema=schema,
+                    dialect="duckdb",
+                )
+                annotate_types(query, schema=schema, dialect="duckdb")
+                col = query.selects[0].this
+                self.assertEqual(col.type.sql("duckdb"), "DECIMAL(10, 0)")
+                self.assertIs(col.meta_get("nonnull"), expected)
+                self.assertIs(col.type.args.get("nullable"), False if expected else None)
+                field_type = query.selects[1].type.expressions[0].kind
+                self.assertIs(field_type.args.get("nullable"), False if expected else None)
+        self.assertIs(nonnull.args.get("nullable"), False)
+
+        query = annotate_types(
+            parse_one("WITH q AS (SELECT 1 AS x) SELECT q.x FROM q", dialect="clickhouse"),
+            dialect="clickhouse",
+        )
+        self.assertEqual(query.selects[0].type.sql("clickhouse"), "UInt8")
+        self.assertIs(query.selects[0].meta_get("nonnull"), True)
+
+    def test_simplify_outer_join(self):
+        struct = exp.DataType.build("STRUCT<flag BOOLEAN>", nullable=False)
+        struct.expressions[0].kind.set("nullable", False)
+        schema = {
+            t: {
+                "k": exp.DataType.build("INT", nullable=False),
+                "flag": exp.DataType.build("BOOLEAN", nullable=False),
+                "v": exp.DataType.build("DECIMAL(10, 0)", nullable=False),
+                "s": struct,
+            }
+            for t in ("l", "r")
+        }
+        with duckdb.connect() as conn:
+            for table, rows in (("l", "(1, FALSE), (2, TRUE)"), ("r", "(1, TRUE), (3, FALSE)")):
+                conn.execute(
+                    f"CREATE TABLE {table} (k INT NOT NULL, flag BOOLEAN NOT NULL, "
+                    "v DECIMAL(10, 0) NOT NULL DEFAULT 1, "
+                    "s STRUCT(flag BOOLEAN) NOT NULL DEFAULT {'flag': TRUE})"
+                )
+                conn.execute(f"INSERT INTO {table} (k, flag) VALUES {rows}")
+
+            for sql in (
+                "SELECT l.k FROM l LEFT JOIN r USING (k) WHERE r.flag OR NOT r.flag",
+                "SELECT q.flag FROM (SELECT * FROM l LEFT JOIN r USING (k)) AS q "
+                "WHERE q.flag OR NOT q.flag",
+                "SELECT r.k FROM l RIGHT JOIN r USING (k) WHERE l.flag OR NOT l.flag",
+                "SELECT l.k FROM l FULL JOIN r USING (k) WHERE r.flag OR NOT r.flag",
+                "SELECT l.k FROM l LEFT JOIN r USING (k) WHERE r.flag OR (NOT r.flag AND l.k = 2)",
+                "SELECT r.k = 1 AND r.k <> 1, r.k = 1 AND r.k + 1 = 0 FROM l LEFT JOIN r USING (k)",
+                "WITH q AS (SELECT r.flag FROM l LEFT JOIN r USING (k) LIMIT 10) "
+                "SELECT q.flag FROM q WHERE q.flag OR NOT q.flag",
+                "SELECT q.v = 2 AND q.v <> 2 FROM "
+                "(SELECT l.v + r.v AS v FROM l LEFT JOIN r USING (k) LIMIT 10) AS q",
+                "SELECT q.flag FROM (SELECT r.s.flag AS flag FROM l LEFT JOIN r USING (k) LIMIT 10) q "
+                "WHERE q.flag OR NOT q.flag",
+                "SELECT q.v = 1 AND q.v <> 1 FROM (SELECT ARRAY[l.k][2] AS v FROM l LIMIT 10) q",
+                "SELECT q.v = 1 AND q.v <> 1 FROM (SELECT (SELECT l.k FROM l WHERE FALSE) AS v "
+                "UNION ALL SELECT l.k AS v FROM l) q",
+                "SELECT q.v = 1 AND q.v <> 1 FROM (SELECT l.v FROM l UNION ALL "
+                "SELECT r.v FROM l LEFT JOIN r USING (k)) q",
+            ):
+                with self.subTest(sql=sql):
+                    optimized = optimizer.optimize(
+                        sql, schema=schema, dialect="duckdb", constant_propagation=True
+                    )
+                    self.assertCountEqual(
+                        conn.execute(optimized.sql("duckdb")).fetchall(),
+                        conn.execute(sql).fetchall(),
+                    )
 
     def test_case_sensitive_json_dot_access(self):
         schema = {

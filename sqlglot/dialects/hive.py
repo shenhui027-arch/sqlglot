@@ -17,10 +17,25 @@ from sqlglot.typing.hive import EXPRESSION_METADATA
 
 
 class Hive(Dialect):
+    DATE_INTERVAL_DATE_UNITS = {"year", "quarter", "month", "year_month"}
+    DATE_INTERVAL_TYPE = exp.DType.TIMESTAMP
+    # Hive types the magnitude before applying a unary sign. Keep the INT fallback
+    # for values that need a parameterized DECIMAL until decimal coercion is supported.
+    INT_LITERAL_TYPES: tuple[tuple[int | None, exp.DType], ...] = (
+        (-(10**38), exp.DType.DOUBLE),
+        (-(2**63), exp.DType.INT),
+        (-(2**31), exp.DType.BIGINT),
+        (2**31 - 1, exp.DType.INT),
+        (2**63 - 1, exp.DType.BIGINT),
+        (10**38 - 1, exp.DType.INT),
+        (None, exp.DType.DOUBLE),
+    )
     ALIAS_POST_TABLESAMPLE = True
     IDENTIFIERS_CAN_START_WITH_DIGIT = True
     SUPPORTS_USER_DEFINED_TYPES = False
     SAFE_DIVISION = True
+    # hive.groupby.position.alias is off by default, so GROUP BY 1 groups by the value 1
+    GROUP_BY_POSITIONS = False
     COLUMN_ALIAS_PRECEDENCE = {
         exp.Having: AliasPrecedence.SOURCE,
         exp.Qualify: AliasPrecedence.SOURCE,
@@ -28,6 +43,7 @@ class Hive(Dialect):
     CONCAT_WS_COALESCE = True
     ARRAY_AGG_INCLUDES_NULLS = None
     ARRAY_REMOVE_PROPAGATES_NULLS = True
+    LEAST_GREATEST_IGNORES_NULLS = False
     REGEXP_EXTRACT_DEFAULT_GROUP = 1
     ALTER_TABLE_SUPPORTS_CASCADE = True
     INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT = False
@@ -121,6 +137,7 @@ class Hive(Dialect):
 
         KEYWORDS = {
             **tokens.Tokenizer.KEYWORDS,
+            "<=>": TokenType.NULLSAFE_EQ,
             "ADD ARCHIVE": TokenType.COMMAND,
             "ADD ARCHIVES": TokenType.COMMAND,
             "ADD FILE": TokenType.COMMAND,

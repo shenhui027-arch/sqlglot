@@ -665,7 +665,7 @@ class TestDialect(Validator):
             write={
                 "starrocks": "TIMESTAMP(a)",
                 "redshift": "CAST(a AS TIMESTAMP WITH TIME ZONE)",
-                "doris": "CAST(a AS DATETIME)",
+                "doris": "CAST(a AS TIMESTAMPTZ)",
                 "mysql": "TIMESTAMP(a)",
             },
         )
@@ -1054,7 +1054,7 @@ class TestDialect(Validator):
                 "hive": "CAST('2020-01-01 12:13:14-08:00' AS TIMESTAMP)",
                 "presto": "CAST('2020-01-01 12:13:14-08:00' AS TIMESTAMP WITH TIME ZONE)",
                 "sqlite": "'2020-01-01 12:13:14-08:00'",
-                "doris": "CAST('2020-01-01 12:13:14-08:00' AS DATETIME)",
+                "doris": "CAST('2020-01-01 12:13:14-08:00' AS TIMESTAMPTZ)",
             },
         )
         self.validate_all(
@@ -1075,7 +1075,7 @@ class TestDialect(Validator):
                 "hive": "CAST(col AS TIMESTAMP)",
                 "presto": "CAST(col AS TIMESTAMP WITH TIME ZONE)",
                 "sqlite": "col",
-                "doris": "CAST(col AS DATETIME)",
+                "doris": "CAST(col AS TIMESTAMPTZ)",
             },
         )
         self.validate_all(
@@ -3469,6 +3469,8 @@ PIVOT(SUM(x) FOR x IN (1))""",
         self.validate_all(
             "SELECT a IS NOT DISTINCT FROM b",
             read={
+                "clickhouse": "SELECT a <=> b",
+                "hive": "SELECT a <=> b",
                 "mysql": "SELECT a <=> b",
                 "postgres": "SELECT a IS NOT DISTINCT FROM b",
             },
@@ -3477,6 +3479,8 @@ PIVOT(SUM(x) FOR x IN (1))""",
                 "postgres": "SELECT a IS NOT DISTINCT FROM b",
             },
         )
+        with self.assertRaises(ParseError):
+            parse_one("SELECT a <=> b", read="trino")
 
     def test_nullsafe_neq(self):
         self.validate_all(
@@ -4775,6 +4779,7 @@ FROM subquery2""",
                     "redshift": f"MEDIAN(x){suffix}",
                     "oracle": f"MEDIAN(x){suffix}",
                     "clickhouse": f"median(x){suffix}",
+                    "mysql": UnsupportedError,
                     "postgres": f"PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x){suffix}",
                 },
             )
@@ -4784,6 +4789,7 @@ FROM subquery2""",
             "SELECT SUM(x) FILTER(WHERE c = 'US'), COUNT(*) FILTER(WHERE c > 1), COUNT(DISTINCT x) FILTER(WHERE c > 1) FROM t",
             write={
                 "bigquery": "SELECT SUM(IF(c = 'US', x, NULL)), COUNTIF(c > 1), COUNT(DISTINCT IF(c > 1, x, NULL)) FROM t",
+                "doris": "SELECT SUM(IF(c = 'US', x, NULL)), COUNT(IF(c > 1, 1, NULL)), COUNT(DISTINCT IF(c > 1, x, NULL)) FROM t",
                 "snowflake": "SELECT SUM(IFF(c = 'US', x, NULL)), COUNT_IF(c > 1), COUNT(DISTINCT IFF(c > 1, x, NULL)) FROM t",
                 "tsql": "SELECT SUM(IIF(c = 'US', x, NULL)), COUNT(IIF(c > 1, 1, NULL)), COUNT_BIG(DISTINCT IIF(c > 1, x, NULL)) FROM t",
             },
@@ -5904,7 +5910,7 @@ FROM subquery2""",
         self.assertEqual(parsed_expr.this.args.get("zone").sql("postgres"), "INTERVAL '3 HOURS'")
 
     def test_underscore_scientific_notation(self):
-        for dialect in ("duckdb", "clickhouse", "sqlite"):
+        for dialect in ("duckdb", "clickhouse", "postgres", "sqlite"):
             for notation in ("e", "E"):
                 for sign in ("", "-", "+"):
                     with self.subTest(f"Testing notation: {notation}, sign: {sign} for {dialect}"):

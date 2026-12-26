@@ -76,11 +76,6 @@ class SQLiteParser(parser.Parser):
         TokenType.PLUS: lambda self: self.expression(exp.Pos(this=self._parse_unary())),
     }
 
-    PRIMARY_PARSERS = {
-        **parser.Parser.PRIMARY_PARSERS,
-        TokenType.HEX_STRING: lambda self, token: self._parse_hex_string(token),
-    }
-
     STRING_ALIASES = True
     ALTER_RENAME_REQUIRES_COLUMN = False
     JOINS_HAVE_EQUAL_PRECEDENCE = True
@@ -329,6 +324,17 @@ class SQLiteParser(parser.Parser):
             collate = self.expression(exp.Collate(this=this, expression=self._parse_unary()))
             self._normalize_collate(collate)
             this = collate
+
+        return this
+
+    def _parse_primary_key_part(self) -> exp.Expr | None:
+        this = self._parse_field()
+        if self._match(TokenType.COLLATE):
+            collation = self._parse_id_var(any_token=False) or self._parse_string()
+            this = self.expression(exp.Collate(this=this, expression=collation))
+
+        if self._match_set((TokenType.ASC, TokenType.DESC), advance=False):
+            return self._parse_ordered(lambda: this)
 
         return this
 

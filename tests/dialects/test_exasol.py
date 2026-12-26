@@ -7,9 +7,15 @@ class TestExasol(Validator):
     maxDiff = None
 
     def test_exasol(self):
+        self.validate_identity("SELECT 1 ^= 0, 1^=1", "SELECT 1 <> 0, 1 <> 1")
         self.validate_identity(
             "SELECT 1 AS [x]",
             'SELECT 1 AS "x"',
+        )
+        self.validate_identity("SELECT 1 'Time'", 'SELECT 1 AS "Time"')
+        self.validate_identity(
+            "SELECT DUMMY 'RAW uncompressed [GiB]', 2 'it''s' FROM DUAL",
+            """SELECT DUMMY AS "RAW uncompressed [GiB]", 2 AS "it's" FROM DUAL""",
         )
         self.validate_identity("SYSTIMESTAMP", "SYSTIMESTAMP()")
         self.validate_identity("SELECT SYSTIMESTAMP()")
@@ -620,11 +626,17 @@ class TestExasol(Validator):
                 )
 
             with self.subTest(f"Testing {unit}S_BETWEEN"):
+                # BigQuery diffs a TIMESTAMP as a DATETIME for units longer than DAY
+                now = (
+                    "CAST(CURRENT_TIMESTAMP() AS DATETIME)"
+                    if unit in ("WEEK", "MONTH", "YEAR")
+                    else "CURRENT_TIMESTAMP()"
+                )
                 self.validate_all(
                     f"SELECT {unit}S_BETWEEN(TIMESTAMP '2000-02-28 00:00:00', CURRENT_TIMESTAMP)",
                     write={
                         "exasol": f"SELECT {unit}S_BETWEEN(CAST('2000-02-28 00:00:00' AS TIMESTAMP), CURRENT_TIMESTAMP())",
-                        "bigquery": f"SELECT DATE_DIFF(CAST('2000-02-28 00:00:00' AS DATETIME), CURRENT_TIMESTAMP(), {unit})",
+                        "bigquery": f"SELECT DATE_DIFF(CAST('2000-02-28 00:00:00' AS DATETIME), {now}, {unit})",
                         "duckdb": f"SELECT DATE_DIFF('{unit}', CURRENT_TIMESTAMP, CAST('2000-02-28 00:00:00' AS TIMESTAMP))",
                         "presto": f"SELECT DATE_DIFF('{unit}', CURRENT_TIMESTAMP, CAST('2000-02-28 00:00:00' AS TIMESTAMP))",
                         "redshift": f"SELECT DATEDIFF({unit}, GETDATE(), CAST('2000-02-28 00:00:00' AS TIMESTAMP))",
@@ -746,8 +758,8 @@ class TestExasol(Validator):
                 "clickhouse": "LOWER(HEX(SHA1(x)))",
                 "bigquery": "SHA1(x)",
                 "": "SHA(x)",
-                "presto": "SHA1(x)",
-                "trino": "SHA1(x)",
+                "presto": "LOWER(TO_HEX(SHA1(CAST(x AS VARBINARY))))",
+                "trino": "LOWER(TO_HEX(SHA1(CAST(x AS VARBINARY))))",
             },
         )
         self.validate_all(
@@ -758,9 +770,9 @@ class TestExasol(Validator):
                 "bigquery": "TO_HEX(MD5(x))",
                 "clickhouse": "LOWER(HEX(MD5(x)))",
                 "hive": "MD5(x)",
-                "presto": "LOWER(TO_HEX(MD5(x)))",
+                "presto": "LOWER(TO_HEX(MD5(CAST(x AS VARBINARY))))",
                 "spark": "MD5(x)",
-                "trino": "LOWER(TO_HEX(MD5(x)))",
+                "trino": "LOWER(TO_HEX(MD5(CAST(x AS VARBINARY))))",
             },
         )
         self.validate_all(
@@ -788,9 +800,9 @@ class TestExasol(Validator):
                 "spark2": "SHA2(x, 256)",
                 "clickhouse": "LOWER(HEX(SHA256(x)))",
                 "postgres": "ENCODE(SHA256(x), 'hex')",
-                "presto": "LOWER(TO_HEX(SHA256(x)))",
+                "presto": "LOWER(TO_HEX(SHA256(CAST(x AS VARBINARY))))",
                 "redshift": "SHA2(x, 256)",
-                "trino": "LOWER(TO_HEX(SHA256(x)))",
+                "trino": "LOWER(TO_HEX(SHA256(CAST(x AS VARBINARY))))",
                 "duckdb": "SHA256(x)",
                 "snowflake": "SHA2(x, 256)",
             },
@@ -802,8 +814,8 @@ class TestExasol(Validator):
                 "clickhouse": "LOWER(HEX(SHA512(x)))",
                 "bigquery": "SHA512(x)",
                 "spark2": "SHA2(x, 512)",
-                "presto": "LOWER(TO_HEX(SHA512(x)))",
-                "trino": "LOWER(TO_HEX(SHA512(x)))",
+                "presto": "LOWER(TO_HEX(SHA512(CAST(x AS VARBINARY))))",
+                "trino": "LOWER(TO_HEX(SHA512(CAST(x AS VARBINARY))))",
             },
         )
         self.validate_all(

@@ -19,6 +19,7 @@ class Exasol(Dialect):
     # https://docs.exasol.com/db/latest/sql/select.htm
     SUPPORTS_COLUMN_JOIN_MARKS = True
     NULL_ORDERING = "nulls_are_last"
+    LEAST_GREATEST_IGNORES_NULLS = False
     # https://docs.exasol.com/db/latest/sql_references/literals.htm#StringLiterals
     CONCAT_COALESCE = True
 
@@ -54,6 +55,7 @@ class Exasol(Dialect):
         IDENTIFIERS = ['"', ("[", "]")]
         KEYWORDS = {
             **tokens.Tokenizer.KEYWORDS,
+            "^=": TokenType.NEQ,
             "USER": TokenType.CURRENT_USER,
             # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/if.htm
             "ENDIF": TokenType.END,

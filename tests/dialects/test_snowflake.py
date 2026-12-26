@@ -1,6 +1,6 @@
 from unittest import mock
 
-from sqlglot import ParseError, TokenError, UnsupportedError, exp, parse_one, tokenize
+from sqlglot import ErrorLevel, ParseError, TokenError, UnsupportedError, exp, parse_one, tokenize
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
@@ -360,13 +360,13 @@ class TestSnowflake(Validator):
             },
         )
 
-        ast = self.validate_identity(
-            "SELECT RPAD(TO_BINARY('Hi', 'UTF8'), 10, TO_BINARY('_', 'UTF8'))"
-        )
-        annotated = annotate_types(ast, dialect="snowflake")
+        self.validate_identity("SELECT RPAD(TO_BINARY('Hi', 'UTF8'), 10, TO_BINARY('_', 'UTF8'))")
+
+        expr = self.validate_identity("SELECT RPAD(x'61', ?, x'78')")
+        annotated = annotate_types(expr, dialect="snowflake")
         self.assertEqual(
             annotated.sql("duckdb"),
-            "SELECT ENCODE('Hi') || REPEAT(ENCODE('_'), GREATEST(0, 10 - OCTET_LENGTH(ENCODE('Hi'))))",
+            "SELECT ARRAY_EXTRACT(LIST_TRANSFORM([{'v': UNHEX('61'), 'n': CAST(? AS BIGINT), 'p': UNHEX('78')}], LAMBDA __pad : CASE WHEN __pad['n'] IS NULL OR __pad['p'] IS NULL THEN NULL WHEN __pad['n'] <= OCTET_LENGTH(__pad['v']) OR OCTET_LENGTH(__pad['p']) = 0 THEN ARRAY_SLICE(__pad['v'], 1, GREATEST(__pad['n'], 0)) ELSE __pad['v'] || REPEAT(__pad['p'], (__pad['n'] - OCTET_LENGTH(__pad['v'])) // OCTET_LENGTH(__pad['p'])) || ARRAY_SLICE(__pad['p'], 1, (__pad['n'] - OCTET_LENGTH(__pad['v'])) % OCTET_LENGTH(__pad['p'])) END), 1)",
         )
 
         self.validate_identity("SELECT SOUNDEX(column_name)")
@@ -417,15 +417,19 @@ class TestSnowflake(Validator):
             "SELECT REGR_VALX(y, x)",
             write={
                 "snowflake": "SELECT REGR_VALX(y, x)",
-                "duckdb": "SELECT CASE WHEN y IS NULL THEN CAST(NULL AS DOUBLE) ELSE x END",
+                "duckdb": "SELECT CASE WHEN y IS NULL THEN NULL ELSE x END",
             },
         )
         self.validate_all(
             "SELECT REGR_VALY(y, x)",
             write={
                 "snowflake": "SELECT REGR_VALY(y, x)",
-                "duckdb": "SELECT CASE WHEN x IS NULL THEN CAST(NULL AS DOUBLE) ELSE y END",
+                "duckdb": "SELECT CASE WHEN x IS NULL THEN NULL ELSE y END",
             },
+        )
+        self.validate_all(
+            "SELECT REGR_VALX(NULL, NULL)",
+            write={"duckdb": "SELECT CASE WHEN NULL IS NULL THEN NULL ELSE NULL END"},
         )
         self.validate_identity("SELECT REGR_AVGX(y, x)")
         self.validate_identity("SELECT REGR_AVGY(y, x)")
@@ -470,7 +474,7 @@ class TestSnowflake(Validator):
             "SELECT GREATEST(1, 2)",
             write={
                 "snowflake": "SELECT GREATEST(1, 2)",
-                "duckdb": "SELECT CASE WHEN 1 IS NULL OR 2 IS NULL THEN NULL ELSE GREATEST(1, 2) END",
+                "duckdb": "SELECT GREATEST(1, 2)",
             },
         )
         self.validate_all(
@@ -484,7 +488,7 @@ class TestSnowflake(Validator):
             "SELECT LEAST(1, 2)",
             write={
                 "snowflake": "SELECT LEAST(1, 2)",
-                "duckdb": "SELECT CASE WHEN 1 IS NULL OR 2 IS NULL THEN NULL ELSE LEAST(1, 2) END",
+                "duckdb": "SELECT LEAST(1, 2)",
             },
         )
         self.validate_all(
@@ -920,6 +924,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT DAYOFWEEKISO('2024-01-15'::DATE)",
             write={
+                "databricks": "SELECT ((DAYOFWEEK(CAST('2024-01-15' AS DATE)) + 5) % 7 + 1)",
                 "snowflake": "SELECT DAYOFWEEKISO(CAST('2024-01-15' AS DATE))",
                 "duckdb": "SELECT ISODOW(CAST('2024-01-15' AS DATE))",
             },
@@ -983,6 +988,12 @@ class TestSnowflake(Validator):
         self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.*)")
         self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.* ILIKE 'col1%')")
         self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.* EXCLUDE (col1, col2))")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(key, value)")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL('a', x = 1, 'b', y IN (1, 2), 'c', z)")
+        self.validate_identity(
+            "OBJECT_CONSTRUCT_KEEP_NULL('a', x, 'b', y IS NOT NULL)",
+            "OBJECT_CONSTRUCT_KEEP_NULL('a', x, 'b', NOT y IS NULL)",
+        )
         with self.assertRaises(ParseError):
             parse_one("OBJECT_CONSTRUCT_KEEP_NULL(t.*, 'a', 1)", dialect="snowflake")
         self.validate_identity("SELECT CAST('2021-01-01' AS DATE) + INTERVAL '1 DAY'")
@@ -1486,7 +1497,7 @@ class TestSnowflake(Validator):
             write={
                 "snowflake": "SELECT ARRAY_INTERSECTION([1, 2], [2, 3])",
                 "starrocks": "SELECT ARRAY_INTERSECT([1, 2], [2, 3])",
-                "duckdb": "SELECT CASE WHEN [1, 2] IS NULL OR [2, 3] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2], GENERATE_SERIES(1, LENGTH([1, 2]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2][1:pair[2]], LAMBDA e : e IS NOT DISTINCT FROM pair[1])) <= LENGTH(LIST_FILTER([2, 3], LAMBDA e : e IS NOT DISTINCT FROM pair[1])))), LAMBDA pair : pair[1]) END",
+                "duckdb": "SELECT CASE WHEN [1, 2] IS NULL OR [2, 3] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2], GENERATE_SERIES(1, LENGTH([1, 2]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2][1:STRUCT_EXTRACT(pair, 2)], LAMBDA e : e IS NOT DISTINCT FROM STRUCT_EXTRACT(pair, 1))) <= LENGTH(LIST_FILTER([2, 3], LAMBDA e : e IS NOT DISTINCT FROM STRUCT_EXTRACT(pair, 1))))), LAMBDA pair : STRUCT_EXTRACT(pair, 1)) END",
             },
         )
         self.validate_all(
@@ -2029,25 +2040,55 @@ class TestSnowflake(Validator):
         self.validate_all(
             "DIV0NULL(foo, bar)",
             write={
-                "snowflake": "IFF(bar = 0 OR bar IS NULL, 0, foo / bar)",
-                "sqlite": "IIF(bar = 0 OR bar IS NULL, 0, CAST(foo AS REAL) / bar)",
-                "presto": "IF(bar = 0 OR bar IS NULL, 0, CAST(foo AS DOUBLE) / bar)",
-                "spark": "IF(bar = 0 OR bar IS NULL, 0, foo / bar)",
-                "hive": "IF(bar = 0 OR bar IS NULL, 0, foo / bar)",
-                "duckdb": "CASE WHEN bar = 0 OR bar IS NULL THEN 0 ELSE foo / bar END",
+                "snowflake": "IFF(bar = 0 OR bar IS NULL, IFF(foo IS NULL, NULL, 0), foo / bar)",
+                "sqlite": "IIF(bar = 0 OR bar IS NULL, IIF(foo IS NULL, NULL, 0), CAST(foo AS REAL) / bar)",
+                "presto": "IF(bar = 0 OR bar IS NULL, IF(foo IS NULL, NULL, 0), CAST(foo AS DOUBLE) / bar)",
+                "spark": "IF(bar = 0 OR bar IS NULL, IF(foo IS NULL, NULL, 0), foo / bar)",
+                "hive": "IF(bar = 0 OR bar IS NULL, IF(foo IS NULL, NULL, 0), foo / bar)",
+                "duckdb": (
+                    "CASE WHEN bar = 0 OR bar IS NULL THEN CASE WHEN foo IS NULL THEN NULL ELSE 0 END "
+                    "ELSE foo / bar END"
+                ),
             },
         )
         self.validate_all(
             "DIV0NULL(a - b, c - d)",
             write={
-                "snowflake": "IFF((c - d) = 0 OR (c - d) IS NULL, 0, (a - b) / (c - d))",
-                "sqlite": "IIF((c - d) = 0 OR (c - d) IS NULL, 0, CAST((a - b) AS REAL) / (c - d))",
-                "presto": "IF((c - d) = 0 OR (c - d) IS NULL, 0, CAST((a - b) AS DOUBLE) / (c - d))",
-                "spark": "IF((c - d) = 0 OR (c - d) IS NULL, 0, (a - b) / (c - d))",
-                "hive": "IF((c - d) = 0 OR (c - d) IS NULL, 0, (a - b) / (c - d))",
-                "duckdb": "CASE WHEN (c - d) = 0 OR (c - d) IS NULL THEN 0 ELSE (a - b) / (c - d) END",
+                "snowflake": (
+                    "IFF((c - d) = 0 OR (c - d) IS NULL, IFF((a - b) IS NULL, NULL, 0), (a - b) / (c - d))"
+                ),
+                "sqlite": (
+                    "IIF((c - d) = 0 OR (c - d) IS NULL, IIF((a - b) IS NULL, NULL, 0), "
+                    "CAST((a - b) AS REAL) / (c - d))"
+                ),
+                "presto": (
+                    "IF((c - d) = 0 OR (c - d) IS NULL, IF((a - b) IS NULL, NULL, 0), "
+                    "CAST((a - b) AS DOUBLE) / (c - d))"
+                ),
+                "spark": (
+                    "IF((c - d) = 0 OR (c - d) IS NULL, IF((a - b) IS NULL, NULL, 0), (a - b) / (c - d))"
+                ),
+                "hive": (
+                    "IF((c - d) = 0 OR (c - d) IS NULL, IF((a - b) IS NULL, NULL, 0), (a - b) / (c - d))"
+                ),
+                "duckdb": (
+                    "CASE WHEN (c - d) = 0 OR (c - d) IS NULL "
+                    "THEN CASE WHEN (a - b) IS NULL THEN NULL ELSE 0 END ELSE (a - b) / (c - d) END"
+                ),
             },
         )
+
+        dividend = "CAST(NULL AS DECIMAL(10, 2))"
+        for divisor in ("0", "CAST(NULL AS DECIMAL(8, 3))", "2"):
+            with self.subTest(divisor=divisor):
+                self.validate_transpile(
+                    f"SELECT DIV0NULL({dividend}, {divisor})",
+                    f"SELECT CASE WHEN {divisor} = 0 OR {divisor} IS NULL "
+                    f"THEN CASE WHEN {dividend} IS NULL THEN NULL ELSE 0 END "
+                    f"ELSE {dividend} / {divisor} END",
+                    write_dialect="duckdb",
+                )
+
         self.validate_all(
             "ZEROIFNULL(foo)",
             write={
@@ -2533,7 +2574,7 @@ class TestSnowflake(Validator):
             "EDITDISTANCE(col1, col2, 3)",
             write={
                 "bigquery": "EDIT_DISTANCE(col1, col2, max_distance => 3)",
-                "duckdb": "CASE WHEN LEVENSHTEIN(col1, col2) IS NULL OR 3 IS NULL THEN NULL ELSE LEAST(LEVENSHTEIN(col1, col2), 3) END",
+                "duckdb": "CASE WHEN LEVENSHTEIN(col1, col2) IS NULL THEN NULL ELSE LEAST(LEVENSHTEIN(col1, col2), 3) END",
                 "postgres": "LEVENSHTEIN_LESS_EQUAL(col1, col2, 3)",
                 "snowflake": "EDITDISTANCE(col1, col2, 3)",
             },
@@ -3206,8 +3247,12 @@ class TestSnowflake(Validator):
         self.validate_identity(
             "SELECT MONTHS_BETWEEN(CAST('2019-03-15' AS DATE), CAST('2019-02-15' AS DATE))"
         )
-        self.validate_identity(
-            "SELECT MONTHS_BETWEEN(CAST('2019-03-01 02:00:00' AS TIMESTAMP), CAST('2019-02-15 01:00:00' AS TIMESTAMP))"
+        self.validate_all(
+            "SELECT MONTHS_BETWEEN(CAST('2019-03-01 02:00:00' AS TIMESTAMP), CAST('2019-02-15 01:00:00' AS TIMESTAMP))",
+            write={
+                "snowflake": "SELECT MONTHS_BETWEEN(CAST('2019-03-01 02:00:00' AS TIMESTAMP), CAST('2019-02-15 01:00:00' AS TIMESTAMP))",
+                "duckdb": "SELECT DATE_DIFF('MONTH', CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE), CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE)) + CASE WHEN DAY(CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE)) = DAY(CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE)) OR (DAY(CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE)) = DAY(LAST_DAY(CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE))) AND DAY(CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE)) = DAY(LAST_DAY(CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE)))) THEN 0 ELSE (DAY(CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE)) - DAY(CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE))) / 31.0 + (DATE_DIFF('SECOND', CAST(CAST('2019-03-01 02:00:00' AS TIMESTAMP) AS DATE), CAST('2019-03-01 02:00:00' AS TIMESTAMP)) - DATE_DIFF('SECOND', CAST(CAST('2019-02-15 01:00:00' AS TIMESTAMP) AS DATE), CAST('2019-02-15 01:00:00' AS TIMESTAMP))) / 2678400.0 END",
+            },
         )
 
         self.validate_identity(
@@ -5082,6 +5127,24 @@ class TestSnowflake(Validator):
                     },
                 )
 
+        self.validate_identity(
+            "ALTER TABLE a ALTER COLUMN b COMMENT 'x', COLUMN c DROP NOT NULL"
+        ).assert_is(exp.Alter)
+        self.validate_identity(
+            "ALTER TABLE a MODIFY (b COMMENT 'x', c SET DATA TYPE VARCHAR(50))",
+            "ALTER TABLE a ALTER COLUMN b COMMENT 'x', COLUMN c SET DATA TYPE VARCHAR(50)",
+        ).assert_is(exp.Alter)
+        self.validate_identity(
+            "ALTER TABLE a MODIFY (b UNSET COMMENT, sortkey COMMENT 'x')",
+            "ALTER TABLE a ALTER COLUMN b UNSET COMMENT, COLUMN sortkey COMMENT 'x'",
+        ).assert_is(exp.Alter)
+        self.assertEqual(
+            self.parse_one("ALTER TABLE a ALTER COLUMN b COMMENT 'x', COLUMN c SET NOT NULL").sql(
+                self.dialect, unsupported_level=ErrorLevel.RAISE
+            ),
+            "ALTER TABLE a ALTER COLUMN b COMMENT 'x', COLUMN c SET NOT NULL",
+        )
+
     def test_user_defined_functions(self):
         self.validate_all(
             "CREATE FUNCTION a(x DATE, y BIGINT) RETURNS ARRAY LANGUAGE JAVASCRIPT AS $$ SELECT 1 $$",
@@ -5946,6 +6009,20 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
         )
 
     def test_match_recognize(self):
+        clause = "MATCH_RECOGNIZE (PARTITION BY x ORDER BY y PATTERN (A+) DEFINE A AS y > 0)"
+
+        self.validate_identity(f"SELECT * FROM a AS o {clause} m JOIN b ON m.x = b.x")
+        self.validate_identity(f"SELECT * FROM a JOIN b {clause} m ON a.x = m.x")
+        self.validate_identity(f"SELECT * FROM a CROSS JOIN b {clause} m")
+        self.validate_identity(f"SELECT * FROM a {clause} m JOIN b {clause} n ON m.x = n.x")
+        self.validate_identity(f"SELECT * FROM a {clause} m, b {clause} n")
+        self.validate_identity(f"SELECT * FROM (a {clause} m)")
+        self.validate_identity(f"SELECT * FROM (a {clause} m JOIN b ON m.x = b.x)")
+        self.validate_identity(f"SELECT * FROM (SELECT x, y FROM a WHERE y > 1) AS s {clause} m")
+        self.validate_identity(
+            f"SELECT * FROM (SELECT a.x, b.y FROM a CROSS JOIN b) AS s {clause} m"
+        )
+
         for window_frame in ("", "FINAL ", "RUNNING "):
             for row in (
                 "ONE ROW PER MATCH",
@@ -5993,6 +6070,10 @@ MATCH_RECOGNIZE (
         self.validate_identity(
             "SHOW TERSE DATABASES HISTORY LIKE 'foo' STARTS WITH 'bla' LIMIT 5 FROM 'bob' WITH PRIVILEGES USAGE, MODIFY"
         )
+
+        self.validate_identity(
+            "SHOW DATABASES LIMIT 1 ->> SELECT COUNT(*) AS c FROM $1", check_command_warning=True
+        ).assert_is(exp.Command)
 
         ast = parse_one("SHOW DATABASES IN ACCOUNT", read="snowflake")
         self.assertEqual(ast.this, "DATABASES")
@@ -6138,6 +6219,27 @@ MATCH_RECOGNIZE (
         self.assertTrue(ast.args["restrict"])
         self.validate_identity("DROP ICEBERG TABLE IF EXISTS t RESTRICT")
 
+    def test_show_indexes(self):
+        ast = self.validate_identity("SHOW INDEXES")
+        self.assertIsInstance(ast, exp.Show)
+        self.assertEqual(ast.this, "INDEXES")
+
+        ast = self.validate_identity(
+            "SHOW TERSE INDEXES LIKE 'SYS%' IN ACCOUNT STARTS WITH 'SYS_' LIMIT 10 FROM 'SYS_A'"
+        )
+        self.assertTrue(ast.args["terse"])
+
+        self.validate_identity("SHOW INDEXES IN DATABASE SNOWFLAKE")
+        self.validate_identity("SHOW INDEXES IN SCHEMA SNOWFLAKE.INFORMATION_SCHEMA")
+        self.validate_identity("SHOW INDEXES IN TABLE SNOWFLAKE.INFORMATION_SCHEMA.TABLES")
+        self.validate_identity("SHOW INDEXES IN TABLE")
+        self.validate_identity("SHOW INDEXES IN TABLE STARTS WITH 'SYS_' LIMIT 10")
+        self.validate_identity("SHOW INDEXES IN TABLE LIMIT 10")
+        self.validate_identity("SHOW INDEXES IN foo", "SHOW INDEXES IN SCHEMA foo")
+        self.validate_identity(
+            "SHOW TERSE INDEXES IN db1.schema1", "SHOW TERSE INDEXES IN SCHEMA db1.schema1"
+        )
+
     def test_show_primary_keys(self):
         self.validate_identity("SHOW PRIMARY KEYS")
         self.validate_identity("SHOW PRIMARY KEYS IN ACCOUNT")
@@ -6172,6 +6274,43 @@ MATCH_RECOGNIZE (
 
         ast = parse_one("SHOW VIEWS IN db1.schema1", read="snowflake")
         self.assertEqual(ast.find(exp.Table).sql(dialect="snowflake"), "db1.schema1")
+
+    def test_show_semantic_views(self):
+        self.validate_identity("SHOW SEMANTIC VIEWS IN APPLICATION app").assert_is(exp.Show)
+        self.validate_identity("SHOW SEMANTIC VIEWS IN APPLICATION PACKAGE pkg").assert_is(exp.Show)
+        self.validate_identity(
+            "SHOW TERSE SEMANTIC VIEWS LIKE '%sales%' IN DATABASE db STARTS WITH 'sales' LIMIT 5 FROM 'sales_q1'"
+        ).assert_is(exp.Show)
+        self.validate_identity(
+            "SHOW SEMANTIC VIEWS IN db.sch", "SHOW SEMANTIC VIEWS IN SCHEMA db.sch"
+        )
+        self.validate_identity(
+            "SHOW SEMANTIC VIEWS IN ACCOUNT ->> SELECT COUNT(*) AS c FROM $1",
+            check_command_warning=True,
+        ).assert_is(exp.Command)
+
+    def test_show_semantic_dimensions_metrics_facts(self):
+        self.validate_identity("SHOW SEMANTIC FACTS IN ACCOUNT").assert_is(exp.Show)
+        self.validate_identity("SHOW SEMANTIC FACTS IN db.sch.my_view").assert_is(exp.Show)
+        self.validate_identity("SHOW SEMANTIC METRICS IN db.sch.my_view").assert_is(exp.Show)
+        self.validate_identity(
+            "SHOW SEMANTIC METRICS IN SCHEMA STARTS WITH 'sales' LIMIT 2"
+        ).assert_is(exp.Show)
+
+        ast = self.validate_identity("SHOW SEMANTIC DIMENSIONS IN db.sch.my_view")
+        self.assertEqual(ast.args["scope"], exp.to_table("db.sch.my_view"))
+
+        ast = self.validate_identity(
+            "SHOW SEMANTIC DIMENSIONS LIKE 'order%' "
+            'IN db.sch."Sales" FOR METRIC orders."Total Revenue" '
+            "STARTS WITH 'order' LIMIT 5"
+        )
+        self.assertEqual(ast.args["for_metric"], exp.to_column('orders."Total Revenue"'))
+
+        self.validate_identity(
+            "SHOW SEMANTIC DIMENSIONS IN db.sch.my_view FOR METRIC m ->> SELECT COUNT(*) AS c FROM $1",
+            check_command_warning=True,
+        ).assert_is(exp.Command)
 
     def test_show_unique_keys(self):
         self.validate_identity("SHOW UNIQUE KEYS")
@@ -6687,6 +6826,13 @@ SINGLE = TRUE""",
 
     def test_listagg(self):
         self.validate_identity("LISTAGG(data['some_field'], ',')")
+        self.validate_all(
+            "LISTAGG(x, ',')",
+            write={
+                "spark, version=3.5": "ARRAY_JOIN(COLLECT_LIST(x), ',')",
+                "databricks, version=16.3": "ARRAY_JOIN(COLLECT_LIST(x), ',')",
+            },
+        )
 
         for distinct in ("", "DISTINCT "):
             for order in ("", " WITHIN GROUP (ORDER BY col)"):
@@ -6767,20 +6913,22 @@ SINGLE = TRUE""",
             with self.subTest(f"Checking  count arg of {node.sql('snowflake')}"):
                 self.assertIsNotNone(node.args.get("count"))
 
+        rows = " FROM (SELECT NULL AS v, 2 AS ts UNION ALL SELECT 'old', 1) AS t"
+        scalar = "SELECT MAX_BY(v, ts), MIN_BY(v, -ts)" + rows
+        duckdb_scalar = "SELECT ARG_MAX_NULL(v, ts), ARG_MIN_NULL(v, -ts)" + rows
         self.validate_all(
-            "SELECT MAX_BY(a, b) FROM t",
-            write={
-                "snowflake": "SELECT MAX_BY(a, b) FROM t",
-                "duckdb": "SELECT ARG_MAX(a, b) FROM t",
-            },
+            scalar,
+            read={"duckdb": duckdb_scalar},
+            write={"snowflake": scalar, "duckdb": duckdb_scalar},
         )
-        self.validate_all(
-            "SELECT MIN_BY(a, b) FROM t",
-            write={
-                "snowflake": "SELECT MIN_BY(a, b) FROM t",
-                "duckdb": "SELECT ARG_MIN(a, b) FROM t",
-            },
-        )
+        for over in ("", " OVER ()"):
+            self.validate_all(
+                f"SELECT MAX_BY(v, ts, 2){over}, MIN_BY(DISTINCT v, -ts, 2){over}" + rows,
+                write={
+                    "duckdb": f"SELECT FLATTEN(ARG_MAX([v], ts, 2){over}), "
+                    f"FLATTEN(ARG_MIN(DISTINCT [v], -ts, 2){over})" + rows,
+                },
+            )
 
     def test_create_view_copy_grants(self):
         # for normal views, 'COPY GRANTS' goes *after* the column list. ref: https://docs.snowflake.com/en/sql-reference/sql/create-view#syntax
@@ -6891,10 +7039,14 @@ SINGLE = TRUE""",
                     f"SELECT * FROM SEMANTIC_VIEW(tbl{metrics_str}{dimensions_str}{fact_str}{where_str}) ORDER BY foo"
                 )
                 self.validate_identity(
-                    f"SELECT * FROM SEMANTIC_VIEW(tbl{dimensions_str}{fact_str}{metrics_str}{where_str})",
-                    f"SELECT * FROM SEMANTIC_VIEW(tbl{metrics_str}{dimensions_str}{fact_str}{where_str})",
+                    f"SELECT * FROM SEMANTIC_VIEW(tbl{dimensions_str}{fact_str}{metrics_str}{where_str})"
                 )
 
+        self.validate_identity("SELECT * FROM SEMANTIC_VIEW(tbl FACTS a.d DIMENSIONS a.b)")
+        self.assertNotEqual(
+            self.parse_one("SELECT * FROM SEMANTIC_VIEW(tbl DIMENSIONS a.b METRICS a.c)"),
+            self.parse_one("SELECT * FROM SEMANTIC_VIEW(tbl METRICS a.c DIMENSIONS a.b)"),
+        )
         self.validate_identity(
             "SELECT * FROM SEMANTIC_VIEW(foo METRICS a.b, a.c DIMENSIONS a.b, a.c WHERE a.b > '1995-01-01')",
             """SELECT
@@ -7606,7 +7758,7 @@ FROM SEMANTIC_VIEW(
             "SELECT ARRAY_EXCEPT([1, 2, 3], [2])",
             write={
                 "snowflake": "SELECT ARRAY_EXCEPT([1, 2, 3], [2])",
-                "duckdb": "SELECT CASE WHEN [1, 2, 3] IS NULL OR [2] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2, 3], GENERATE_SERIES(1, LENGTH([1, 2, 3]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2, 3][1:pair[2]], LAMBDA e : e IS NOT DISTINCT FROM pair[1])) > LENGTH(LIST_FILTER([2], LAMBDA e : e IS NOT DISTINCT FROM pair[1])))), LAMBDA pair : pair[1]) END",
+                "duckdb": "SELECT CASE WHEN [1, 2, 3] IS NULL OR [2] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2, 3], GENERATE_SERIES(1, LENGTH([1, 2, 3]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2, 3][1:STRUCT_EXTRACT(pair, 2)], LAMBDA e : e IS NOT DISTINCT FROM STRUCT_EXTRACT(pair, 1))) > LENGTH(LIST_FILTER([2], LAMBDA e : e IS NOT DISTINCT FROM STRUCT_EXTRACT(pair, 1))))), LAMBDA pair : STRUCT_EXTRACT(pair, 1)) END",
             },
         )
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import typing as t
+
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import build_date_delta, build_formatted_time
 from sqlglot.helper import seq_get
@@ -8,6 +10,7 @@ from sqlglot.tokens import TokenType
 
 
 class DatabricksParser(SparkParser):
+    MATCH_RECOGNIZE_APPLIES_TO_JOINS = True
     LOG_DEFAULTS_TO_LN = True
     STRICT_CAST = True
     COLON_IS_VARIANT_EXTRACT = True
@@ -18,8 +21,8 @@ class DatabricksParser(SparkParser):
         TokenType.OPTIMIZE: lambda self: self._parse_optimize(),
     }
 
-    FUNCTIONS = {
-        **SparkParser.FUNCTIONS,
+    FUNCTIONS: t.ClassVar[dict[str, t.Callable]] = {
+        **{k: v for k, v in SparkParser.FUNCTIONS.items() if k != "VECTOR_SEARCH"},
         "IFF": exp.If.from_arg_list,
         "GETDATE": exp.CurrentTimestamp.from_arg_list,
         "DATEDIFF": build_date_delta(exp.DateDiff),
@@ -33,7 +36,12 @@ class DatabricksParser(SparkParser):
 
     NO_PAREN_FUNCTION_PARSERS = {
         **SparkParser.NO_PAREN_FUNCTION_PARSERS,
-        "CURDATE": lambda self: self._parse_curdate(),
+        "CURDATE": lambda self: self.expression(
+            self._parse_wrapped(exp.CurrentDate, optional=True)
+        ),
+        "CURRENT_PATH": lambda self: self.expression(
+            self._parse_wrapped(exp.CurrentPath, optional=True)
+        ),
     }
 
     FUNCTION_PARSERS = {
@@ -87,12 +95,6 @@ class DatabricksParser(SparkParser):
         command = self._parse_as_command(start)
         command.set("this", start.text.upper())
         return self.expression(command)
-
-    def _parse_curdate(self) -> exp.CurrentDate:
-        # CURDATE, an alias for CURRENT_DATE, has optional parentheses
-        if self._match(TokenType.L_PAREN):
-            self._match_r_paren()
-        return self.expression(exp.CurrentDate())
 
     def _parse_primary_key_part(self) -> exp.Expr | None:
         this = super()._parse_primary_key_part()

@@ -1,17 +1,26 @@
 from __future__ import annotations
 
-from sqlglot import tokens
+from sqlglot import exp, tokens
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.generators.dremio import DremioGenerator
 from sqlglot.parsers.dremio import DremioParser
+from sqlglot.typing.dremio import EXPRESSION_METADATA
 
 
 class Dremio(Dialect):
+    DATE_INTERVAL_TYPE = exp.DType.DATE
+    INT_LITERAL_TYPES = (
+        (-(2**31) - 1, exp.DType.BIGINT),
+        (2**31 - 1, exp.DType.INT),
+        (None, exp.DType.BIGINT),
+    )
+    EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
     SUPPORTS_USER_DEFINED_TYPES = False
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
     TYPED_DIVISION = True
     NULL_ORDERING = "nulls_are_last"
+    LEAST_GREATEST_IGNORES_NULLS = False
     SUPPORTS_VALUES_DEFAULT = False
 
     TIME_MAPPING = {
