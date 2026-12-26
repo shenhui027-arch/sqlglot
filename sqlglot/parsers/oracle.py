@@ -129,7 +129,7 @@ class OracleParser(parser.Parser):
         "STORAGE": lambda self: self._parse_storage(),
     }
 
-    STORAGE_OPTIONS = {
+    STORAGE_OPTIONS: t.ClassVar[set[str]] = {
         "INITIAL",
         "NEXT",
         "MINEXTENTS",

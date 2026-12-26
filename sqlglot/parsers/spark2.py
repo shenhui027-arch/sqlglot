@@ -33,7 +33,10 @@ def build_int_div(args: list) -> exp.IntDiv | exp.Paren:
 
 class Spark2Parser(HiveParser):
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
-    COMPARISON_OPERATORS = {**HiveParser.EQUALITY, **HiveParser.COMPARISON}
+    COMPARISON_OPERATORS: t.ClassVar[dict[TokenType, type[exp.Binary]]] = {
+        **HiveParser.EQUALITY,
+        **HiveParser.COMPARISON,
+    }
 
     NORMALIZE_DECIMAL_LITERALS = False
     DECIMAL_LITERALS_ALLOW_NEGATIVE_SCALE = True

@@ -89,13 +89,11 @@ def _build_dispatch(
     return dispatch
 
 
-class ParameterPrefix:
-    """SQL bind markers shared by positional parameters and named placeholders."""
-
-    AT = "@"
-    COLON = ":"
-    DOLLAR = "$"
-    PERCENT = "%"
+# SQL bind markers shared by positional parameters and named placeholders.
+BIND_AT: t.Final = "@"
+BIND_COLON: t.Final = ":"
+BIND_DOLLAR: t.Final = "$"
+BIND_PERCENT: t.Final = "%"
 
 
 class Generator:
@@ -748,8 +746,8 @@ class Generator:
 
     STRUCT_DELIMITER: t.ClassVar = ("<", ">")
 
-    PARAMETER_TOKEN = ParameterPrefix.AT
-    NAMED_PLACEHOLDER_TOKEN = ParameterPrefix.COLON
+    PARAMETER_TOKEN = BIND_AT
+    NAMED_PLACEHOLDER_TOKEN = BIND_COLON
 
     EXPRESSION_PRECEDES_PROPERTIES_CREATABLES: t.ClassVar[set[str]] = set()
 
@@ -3126,7 +3124,7 @@ class Generator:
         using = expression.args.get("using")
 
         if not on_sql and using:
-            on_sql = csv(*(self.sql(column) for column in using))
+            on_sql = csv(*map(self.sql, using))
 
         this = expression.this
         this_sql = self.sql(this)
@@ -3224,8 +3222,8 @@ class Generator:
 
         args = [
             self._simplify_unless_literal(e) if self.LIMIT_ONLY_LITERALS else e
-            for e in (expression.args.get(k) for k in ("offset", "expression"))
-            if e
+            for key in ("offset", "expression")
+            if (e := expression.args.get(key))
         ]
 
         args_sql = ", ".join(self.sql(e) for e in args)
@@ -4092,7 +4090,7 @@ class Generator:
             expression.set("coalesce", True)
             return self.sql(
                 exp.case()
-                .when(exp.or_(*(arg.is_(exp.null()) for arg in all_args)), exp.null())
+                .when(exp.or_(*[arg.is_(exp.null()) for arg in all_args]), exp.null())
                 .else_(expression)
             )
 
@@ -4905,7 +4903,7 @@ class Generator:
 
     def dpipe_sql(self, expression: exp.DPipe) -> str:
         if self.dialect.STRICT_STRING_CONCAT and expression.args.get("safe"):
-            return self.func("CONCAT", *(exp.cast(e, exp.DType.TEXT) for e in expression.flatten()))
+            return self.func("CONCAT", *[exp.cast(e, exp.DType.TEXT) for e in expression.flatten()])
         return self.binary(expression, "||")
 
     def nullif_zero_divisor(self, expression: exp.Div | exp.Mod) -> None:
@@ -5215,17 +5213,17 @@ class Generator:
             arg_sqls = [self.sql(arg) for arg in args]
             return self.func(
                 name,
-                *(
+                *[
                     self._extremum_coalesce_sql(arg_sqls[i:] + arg_sqls[:i])
                     for i in range(len(arg_sqls))
-                ),
+                ],
             )
 
         if not repeated:
             return self.func(name, *args)
 
         case = exp.case().when(
-            exp.or_(*(arg.is_(exp.null()) for arg in repeated), copy=False),
+            exp.or_(*[arg.is_(exp.null()) for arg in repeated], copy=False),
             exp.null(),
             copy=False,
         )
@@ -5317,7 +5315,7 @@ class Generator:
             return ""
 
         if flat:
-            return sep.join(sql for sql in (self.sql(e) for e in expressions) if sql)
+            return sep.join(filter(None, map(self.sql, expressions)))
 
         num_sqls = len(expressions)
         result_sqls = []

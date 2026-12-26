@@ -203,7 +203,13 @@ class PrestoParser(parser.Parser):
         TokenType.SHOW: lambda self: self._parse_show(),
     }
 
-    SHOW_NAME_PARTS = {"CATALOGS": 0, "SCHEMAS": 1, "TABLES": 2, "COLUMNS": 3, "STATS": 3}
+    SHOW_NAME_PARTS: t.ClassVar[dict[str, int]] = {
+        "CATALOGS": 0,
+        "SCHEMAS": 1,
+        "TABLES": 2,
+        "COLUMNS": 3,
+        "STATS": 3,
+    }
 
     def _parse_show(self) -> exp.Show | exp.Command:
         start = self._prev

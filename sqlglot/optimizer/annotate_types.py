@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import typing as t
 
@@ -489,10 +490,10 @@ class TypeAnnotator:
             column_types = (
                 self._get_setop_column_types(scope.expression)
                 if isinstance(scope.expression, exp.SetOperation)
-                else (
+                else [
                     (s.output_name, _projected_type(dtype, s) if (dtype := s.type) else None)
                     for s in scope.expression.selects
-                )
+                ]
             )
             struct_type = exp.DataType(
                 this=exp.DType.STRUCT,
@@ -940,7 +941,7 @@ class TypeAnnotator:
 
         for name, agg_type in zip(
             output_names[agg_cols_offset:],
-            (a for _ in pivot_constants for a in agg_types),
+            itertools.cycle(agg_types),
         ):
             if agg_type:
                 new_types[name] = agg_type

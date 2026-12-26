@@ -53,7 +53,8 @@ class DorisGenerator(MySQLGenerator):
     UPDATE_STATEMENT_SUPPORTS_FROM = True
 
     # Doris has no RENAME TABLE statement, only ALTER TABLE ... RENAME
-    renametable_sql = Generator.renametable_sql
+    def renametable_sql(self, expression: exp.RenameTable) -> str:
+        return Generator.renametable_sql(self, expression)
 
     TYPE_MAPPING = {
         **MySQLGenerator.TYPE_MAPPING,

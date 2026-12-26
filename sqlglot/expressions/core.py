@@ -2901,10 +2901,11 @@ def _apply_set_operation(
 ) -> t.Any:
     if len(expressions) < 2:
         raise ValueError(f"At least two expressions are required by {set_operation.__name__}.")
-    return reduce(
-        lambda x, y: set_operation(this=x, expression=y, distinct=distinct, **opts),
-        (maybe_parse(e, dialect=dialect, copy=copy, **opts) for e in expressions),
-    )
+    result = maybe_parse(expressions[0], dialect=dialect, copy=copy, **opts)
+    for expression in expressions[1:]:
+        right = maybe_parse(expression, dialect=dialect, copy=copy, **opts)
+        result = set_operation(this=result, expression=right, distinct=distinct, **opts)
+    return result
 
 
 SAFE_IDENTIFIER_RE: t.Pattern[str] = re.compile(r"^[_a-zA-Z][\w]*$")
@@ -3218,7 +3219,6 @@ def column(
     )
 
     if fields:
-        this = Dot.build(
-            (this, *(to_identifier(field, quoted=quoted, copy=copy) for field in fields))
-        )
+        for field in fields:
+            this = Dot(this=this, expression=to_identifier(field, quoted=quoted, copy=copy))
     return this

@@ -97,9 +97,9 @@ def qualify_derived_table_outputs(expression: exp.Expr) -> exp.Expr:
         # themselves, because the latter are going to be replaced by new nodes when the aliases
         # are added and hence we won't be able to reach these newly added Alias parents
         query = expression.this
-        unaliased_column_indexes = (
+        unaliased_column_indexes = [
             i for i, c in enumerate(query.selects) if isinstance(c, exp.Column) and not c.alias
-        )
+        ]
 
         qualify_outputs(query, dialect=TSQL())
 

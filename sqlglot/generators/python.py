@@ -25,7 +25,9 @@ def _rename(self, e):
             return self.func(e.key, *values)
 
         if isinstance(e, exp.Func) and e.is_var_len_args:
-            args = itertools.chain.from_iterable(x if isinstance(x, list) else [x] for x in values)
+            args = itertools.chain.from_iterable(
+                [x if isinstance(x, list) else [x] for x in values]
+            )
             return self.func(e.key, *args)
 
         return self.func(e.key, *values)

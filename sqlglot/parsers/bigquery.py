@@ -415,7 +415,7 @@ class BigQueryParser(parser.Parser):
         if type(value) is exp.Cast and value.is_type(exp.DType.DATE) and value.this.is_string:
             # Add leading 0s to month and day in YYYY-M-D date strings
             if match := re.fullmatch(r"([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})", value.name):
-                year, month, day = (int(part) for part in match.groups())
+                year, month, day = map(int, match.groups())
                 name = f"{year}_{month:02}_{day:02}"
             else:
                 name = value.name.replace("-", "_")
@@ -496,10 +496,10 @@ class BigQueryParser(parser.Parser):
 
         if isinstance(table.this, exp.Identifier) and any("." in p.name for p in table.parts):
             alias = table.this
-            catalog, db, this_id, *rest = (
+            catalog, db, this_id, *rest = [
                 exp.to_identifier(p, quoted=True)
                 for p in _split_qualified_name(".".join(p.name for p in table.parts), 3)
-            )
+            ]
 
             for part in (catalog, db, this_id):
                 if part:
@@ -556,10 +556,10 @@ class BigQueryParser(parser.Parser):
         if isinstance(column, exp.Column):
             parts = column.parts
             if any("." in p.name for p in parts):
-                catalog, db, table, this_id, *rest = (
+                catalog, db, table, this_id, *rest = [
                     exp.to_identifier(p, quoted=True)
                     for p in _split_qualified_name(".".join(p.name for p in parts), 4)
-                )
+                ]
 
                 this: exp.Expr | None = this_id
                 if rest and this:

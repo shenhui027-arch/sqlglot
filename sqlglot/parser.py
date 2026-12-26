@@ -2113,8 +2113,8 @@ class Parser:
     # are matched case sensitively, e.g. PostgreSQL's one-byte "char" is not CHAR
     QUOTED_TYPES_TO_PRESERVE: t.ClassVar[set[str]] = set()
 
-    SHOW_TRIE: t.ClassVar[dict] = new_trie(key.split(" ") for key in SHOW_PARSERS)
-    SET_TRIE: t.ClassVar[dict] = new_trie(key.split(" ") for key in SET_PARSERS)
+    SHOW_TRIE: t.ClassVar[dict] = new_trie([key.split(" ") for key in SHOW_PARSERS])
+    SET_TRIE: t.ClassVar[dict] = new_trie([key.split(" ") for key in SET_PARSERS])
 
     def __init__(
         self,

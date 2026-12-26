@@ -1156,7 +1156,7 @@ class Simplifier:
             # A AND C AND B -> A AND B AND C
             for i, (sql, e) in enumerate(arr[1:]):
                 if sql < arr[i][0]:
-                    expression = result_func(*(e for _, e in sorted(arr)), copy=False)
+                    expression = result_func(*[e for _, e in sorted(arr)], copy=False)
                     break
             else:
                 # we didn't have to sort but maybe we need to dedup
@@ -1552,7 +1552,7 @@ class Simplifier:
             expressions or expression.flatten(unnest=False), lambda e: e.is_string
         ):
             if is_string_group:
-                new_args.append(exp.Literal.string(sep.join(string.name for string in group)))
+                new_args.append(exp.Literal.string(sep.join([string.name for string in group])))
             else:
                 new_args.extend(group)
 
@@ -1607,7 +1607,7 @@ class Simplifier:
             return expression
 
         # For a partial reduction, check the existing annotations on every surviving result.
-        for result in (kept, *(case.args["true"] for case in remaining)):
+        for result in (kept, *[case.args["true"] for case in remaining]):
             result_type = result.type
             if result_type is None or not dtype.is_type(result_type, check_nullable=True):
                 return expression

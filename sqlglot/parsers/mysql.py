@@ -266,8 +266,8 @@ class MySQLParser(parser.Parser):
         "NAMES": lambda self: self._parse_set_item_names(),
     }
 
-    SHOW_TRIE = new_trie(key.split(" ") for key in SHOW_PARSERS)
-    SET_TRIE = new_trie(key.split(" ") for key in SET_PARSERS)
+    SHOW_TRIE = new_trie([key.split(" ") for key in SHOW_PARSERS])
+    SET_TRIE = new_trie([key.split(" ") for key in SET_PARSERS])
 
     CONSTRAINT_PARSERS = {
         **parser.Parser.CONSTRAINT_PARSERS,

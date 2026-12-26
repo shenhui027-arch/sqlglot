@@ -103,7 +103,7 @@ class RangeReader:
         return len(self.range)
 
     def __getitem__(self, column: str):
-        return (self.table[i][column] for i in self.range)
+        return map(lambda i: self.table[i][column], self.range)
 
 
 class RowReader:

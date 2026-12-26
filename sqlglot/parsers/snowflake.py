@@ -906,7 +906,7 @@ class SnowflakeParser(parser.Parser):
         "TERSE UNIQUE KEYS": _show_parser("UNIQUE KEYS"),
     }
 
-    SHOW_TRIE = new_trie(key.split(" ") for key in SHOW_PARSERS)
+    SHOW_TRIE = new_trie([key.split(" ") for key in SHOW_PARSERS])
 
     SCHEMA_UNNAMED_CONSTRAINTS = parser.Parser.SCHEMA_UNNAMED_CONSTRAINTS - {"EXCLUDE"}
 

@@ -101,7 +101,7 @@ class SQLiteParser(parser.Parser):
         TokenType.DARROW: parser.build_json_extract_scalar,
     }
 
-    ARITHMETIC_TOKENS = {
+    ARITHMETIC_TOKENS: t.ClassVar[set[TokenType]] = {
         *parser.Parser.BITWISE,
         *parser.Parser.TERM,
         *parser.Parser.FACTOR,

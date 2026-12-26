@@ -62,7 +62,7 @@ class TeradataParser(parser.Parser):
         "TIMESTAMP": 1,
         "INTERVAL": 0,
     }
-    CONVERSION_ATTRIBUTES = {"FORMAT", "TITLE", "NAMED"}
+    CONVERSION_ATTRIBUTES: t.ClassVar[set[str]] = {"FORMAT", "TITLE", "NAMED"}
 
     CHARSET_TRANSLATORS: t.ClassVar = {
         "GRAPHIC_TO_KANJISJIS",
@@ -229,7 +229,7 @@ class TeradataParser(parser.Parser):
         "QUERY_BAND": lambda self: self._parse_query_band(),
     }
 
-    SET_TRIE = new_trie(key.split(" ") for key in SET_PARSERS)
+    SET_TRIE = new_trie([key.split(" ") for key in SET_PARSERS])
 
     FUNCTION_PARSERS = {
         **parser.Parser.FUNCTION_PARSERS,

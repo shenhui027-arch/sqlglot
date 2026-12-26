@@ -71,7 +71,7 @@ class SparkParser(Spark2Parser):
         "VARIABLE": lambda self: self._parse_set_item_assignment("VARIABLE"),
     }
 
-    SET_TRIE = new_trie(key.split(" ") for key in SET_PARSERS)
+    SET_TRIE = new_trie([key.split(" ") for key in SET_PARSERS])
 
     FUNCTIONS = {
         **Spark2Parser.FUNCTIONS,

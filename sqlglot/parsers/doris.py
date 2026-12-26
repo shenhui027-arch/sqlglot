@@ -58,7 +58,7 @@ class DorisParser(MySQLParser):
     ALTER_DROP_REQUIRES_COLUMN = True
 
     # https://doris.apache.org/docs/sql-manual/basic-element/operators/conditional-operators/full-text-search-operators
-    MATCH_OPERATORS = {
+    MATCH_OPERATORS: t.ClassVar[set[str]] = {
         "MATCH",
         "MATCH_ALL",
         "MATCH_ANY",

@@ -140,7 +140,7 @@ def _derived_table_values_to_unnest(self: BigQueryGenerator, expression: exp.Val
         field_aliases = (
             alias.columns
             if alias and alias.columns
-            else (f"_c{i}" for i in range(len(tup.expressions)))
+            else [f"_c{i}" for i in range(len(tup.expressions))]
         )
         expressions = [
             exp.PropertyEQ(this=exp.to_identifier(name), expression=fld)
@@ -291,7 +291,7 @@ def _widen_decimal(expression: exp.Expr) -> exp.Expr:
     # NUMERIC holds at most 29 integer and 9 fractional digits, e.g. DECIMAL(38, 0) needs BIGNUMERIC
     for node in expression.find_all(exp.DataType):
         if node.is_type(exp.DType.DECIMAL) and node.expressions:
-            precision, *rest = (param.this for param in node.expressions)
+            precision, *rest = [param.this for param in node.expressions]
             scale = rest[0] if rest else exp.Literal.number(0)
             if precision.is_int and scale.is_int:
                 scale_digits = int(scale.name)
@@ -496,7 +496,7 @@ class BigQueryGenerator(generator.Generator):
     JSON_PATH_SINGLE_QUOTE_ESCAPE = True
     CAN_IMPLEMENT_ARRAY_ANY = True
     SUPPORTS_TO_NUMBER = False
-    NAMED_PLACEHOLDER_TOKEN = generator.ParameterPrefix.AT
+    NAMED_PLACEHOLDER_TOKEN = generator.BIND_AT
     HEX_FUNC = "TO_HEX"
     WITH_PROPERTIES_PREFIX = "OPTIONS"
     SUPPORTS_EXPLODING_PROJECTIONS = False

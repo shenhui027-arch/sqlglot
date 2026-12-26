@@ -325,7 +325,7 @@ def _build_datetrunc(args: list) -> exp.TimestampTrunc:
 
 
 class TSQLParser(parser.Parser):
-    BARE_TABLE_HINTS = {
+    BARE_TABLE_HINTS: t.ClassVar[set[str]] = {
         "NOLOCK",
         "READUNCOMMITTED",
         "UPDLOCK",

@@ -765,8 +765,8 @@ def column_table_names(expression: Expr, exclude: str = "") -> set[str]:
     """
     return {
         table
-        for table in (column.table for column in expression.find_all(Column))
-        if table and table != exclude
+        for column in expression.find_all(Column)
+        if (table := column.table) and table != exclude
     }
 
 

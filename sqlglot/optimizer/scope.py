@@ -403,7 +403,7 @@ class Scope:
                 for scope in itertools.chain(
                     self.subquery_scopes,
                     self.udtf_scopes,
-                    (dts for dts in self.derived_table_scopes if dts.can_be_correlated),
+                    filter(lambda dts: dts.can_be_correlated, self.derived_table_scopes),
                 )
                 for column in scope.external_columns
             ]

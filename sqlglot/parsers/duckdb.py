@@ -345,8 +345,8 @@ class DuckDBParser(parser.Parser):
         "VARIABLE": lambda self: self._parse_set_item_assignment("VARIABLE"),
     }
 
-    SHOW_TRIE = new_trie(key.split(" ") for key in SHOW_PARSERS)
-    SET_TRIE = new_trie(key.split(" ") for key in SET_PARSERS)
+    SHOW_TRIE = new_trie([key.split(" ") for key in SHOW_PARSERS])
+    SET_TRIE = new_trie([key.split(" ") for key in SET_PARSERS])
 
     def _parse_min_max(self, func: type[exp.Min] | type[exp.Max]) -> exp.Min | exp.Max:
         expression = self._parse_distinct_arg_function(func)

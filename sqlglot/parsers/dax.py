@@ -375,10 +375,10 @@ class _Table:
             if self.model and _plain(self) and query.args.get("distinct"):
                 if query.selects == [exp.Star()] and self.columns:
                     query.select(
-                        *(c.copy() for c in self.columns.values()), append=False, copy=False
+                        *[c.copy() for c in self.columns.values()], append=False, copy=False
                     )
                 query.set("distinct", None)
-                query.group_by(*(s.copy() for s in query.selects), copy=False)
+                query.group_by(*[s.copy() for s in query.selects], copy=False)
                 return self, scoped
             # A summary's projection can't be replaced: its columns are computed with its groups.
             group = query.args.get("group")
@@ -399,21 +399,21 @@ class _Table:
     ) -> tuple[_Table, list[exp.Expr]]:
         measures = {_aggregation_key(a): a for a in aggregations}
         query = _measures_query(list(measures.values()), model)
-        query.group_by(*(c.copy() for c in model), copy=False)
+        query.group_by(*[c.copy() for c in model], copy=False)
         grouped = _Table(query, None, model=True).select(
             [
-                *((c, c.copy()) for c in model),
-                *(
+                *[(c, c.copy()) for c in model],
+                *[
                     (m.this, _alias(m, m.this.name))
                     if isinstance(m, exp.Agg)
                     else (_qualified(f"_m{i}"), _alias(m, f"_m{i}"))
                     for i, m in enumerate(measures.values())
-                ),
+                ],
             ]
         )
 
         query, _, alias, grouped_alias = _joined(self, grouped, "LEFT")
-        query.select(*(_qualified(name, alias) for name in self.columns or {}), copy=False)
+        query.select(*[_qualified(name, alias) for name in self.columns or {}], copy=False)
         table = _Table(query, self.columns, False, self.schema, self.source(), alias)
         names = list(grouped.columns or {})[len(model) :]
         refs = {key: _qualified(name, grouped_alias) for key, name in zip(measures, names)}
@@ -432,7 +432,7 @@ def _named_columns(
     columns: t.Sequence[tuple[exp.Column, exp.Expr]],
 ) -> tuple[list[exp.Expr], dict[str, exp.Column]]:
     # Model columns whose names clash are named like Power BI names them, e.g. "Customer[Name]".
-    counts = Counter(s.alias_or_name.lower() for _, s in columns)
+    counts = Counter([s.alias_or_name.lower() for _, s in columns])
     selects: list[exp.Expr] = []
     names: dict[str, exp.Column] = {}
     for column, select in columns:
@@ -519,7 +519,7 @@ def _measures_query(
     ]
     sources = [
         *sorted(measure_columns, key=lambda c: not isinstance(c.parent, exp.Agg)),
-        *(c for c in columns if c.table),
+        *[c for c in columns if c.table],
     ]
     query = exp.select()
     if sources:
@@ -604,10 +604,10 @@ def _matching(columns: t.Sequence[exp.Expr], table: _Table, names: t.Sequence[st
     # Whether the columns' values, BLANK included, are in a row of the table's columns of the names
     source = table.query.subquery("_q_0", copy=False)
     alias = source.args["alias"].this
-    on = (
+    on = [
         exp.NullSafeEQ(this=c.copy(), expression=_qualified(n, alias))
         for c, n in zip(columns, names)
-    )
+    ]
     query = exp.select(exp.Literal.number(1)).from_(source, copy=False)
     return exp.Exists(this=query.where(exp.and_(*on, copy=False), copy=False))
 
@@ -628,14 +628,14 @@ def _joined(
     taken = left_source.alias_or_name.lower()
     right_source = _source(right, "_q_2" if taken == "_q_1" else "_q_1", taken)
     # Columns are qualified by the sources' identifiers, which keep their quotes.
-    left_alias, right_alias = (
+    left_alias, right_alias = [
         (source.args.get("alias") or source).this for source in (left_source, right_source)
-    )
+    ]
     # Total rows have blank keys, which match.
-    pairs = (
+    pairs = [
         exp.NullSafeEQ(this=_qualified(a, left_alias), expression=_qualified(b, right_alias))
         for a, b in on
-    )
+    ]
     condition: exp.Expr | None = exp.and_(*pairs, copy=False) if on else None
     if natural:
         join_type = f"NATURAL {join_type or ''}".strip()
@@ -697,10 +697,11 @@ class _Translator:
 
     def evaluate(self, query: exp.Expr, order: list[exp.Ordered]) -> exp.Select:
         if self.schema is not None:
-            expressions = [query, *order, *(value for _, value in self.variables.values())]
-            for column in (c for e in expressions for c in e.find_all(exp.Column)):
-                if column.table:
-                    self.names.setdefault(_key(column), column.this)
+            expressions = [query, *order, *[value for _, value in self.variables.values()]]
+            for expression in expressions:
+                for column in expression.find_all(exp.Column):
+                    if column.table:
+                        self.names.setdefault(_key(column), column.this)
 
         self._count_uses(query)
         table = self.table(query)
@@ -834,7 +835,7 @@ class _Translator:
         pairs = [(_column_name(name), value) for name, value in _pairs(args)]
         star = add and table.columns is None
         if add:
-            pairs = [*((n, _qualified(n)) for n in table.columns or {}), *pairs]
+            pairs = [*[(n, _qualified(n)) for n in table.columns or {}], *pairs]
         values = [self.scalar(value) for _, value in pairs]
         table, scoped = table.row_context(values, projection=True)
         columns = []
@@ -846,7 +847,7 @@ class _Translator:
             columns.append((lineage or _qualified(name), select))
         if star:
             query = table.query.select(
-                exp.Star(), *(s for _, s in columns), append=False, copy=False
+                exp.Star(), *[s for _, s in columns], append=False, copy=False
             )
             return _Table(query, None, table.model, context=table.context)
         return table.select(columns)
@@ -886,8 +887,8 @@ class _Translator:
         left_names = [n for n in left_columns if not index or n not in shared_left]
         right_names = [index] if index else [n for n in right_columns if n not in shared_right]
         columns = [
-            *((left_columns[n], _qualified(n, left_alias)) for n in left_names),
-            *((right_columns[n], _qualified(n, right_alias)) for n in right_names),
+            *[(left_columns[n], _qualified(n, left_alias)) for n in left_names],
+            *[(right_columns[n], _qualified(n, right_alias)) for n in right_names],
         ]
         # A left join's rows are its left table's.
         return _Table(query, None, model=False, context=left.source()).select(columns)
@@ -903,12 +904,12 @@ class _Translator:
             def matches(row: exp.Expr) -> exp.Expr:
                 values = row.expressions if isinstance(row, exp.Tuple) else [row]
                 return exp.and_(
-                    *(
+                    *[
                         _is_null(c.copy())
                         if isinstance(v, exp.Null)
                         else exp.EQ(this=c.copy(), expression=v)
                         for c, v in zip(columns, values)
-                    ),
+                    ],
                     copy=False,
                 )
 
@@ -923,7 +924,7 @@ class _Translator:
                 return None
             condition = _matching(columns, table, list(table.columns))
         query = (
-            exp.select(*(c.copy() for c in columns))
+            exp.select(*[c.copy() for c in columns])
             .from_(exp.Table(this=columns[0].args["table"].copy()), copy=False)
             .where(condition, copy=False)
             .distinct(copy=False)

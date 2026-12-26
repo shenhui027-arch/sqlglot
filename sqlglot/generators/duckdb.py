@@ -843,7 +843,7 @@ def connect_by_to_recursive_cte(expression: exp.Expr) -> exp.Expr:
         star = exp.Star(except_=except_cols) if except_cols else exp.Star()
         outer_select_exprs: list[exp.Expr] = [
             star,
-            *(e for e in base_select_exprs if not e.is_star),
+            *[e for e in base_select_exprs if not e.is_star],
         ]
     else:
         outer_select_exprs = base_select_exprs
@@ -1600,8 +1600,8 @@ def _unqualify_pivot_columns(expression: exp.Expr) -> exp.Expr:
 class DuckDBGenerator(generator.Generator):
     DAYOFWEEK_NAME = "DAYOFWEEK"
     DAYOFWEEK_ZERO_BASED = True
-    PARAMETER_TOKEN = generator.ParameterPrefix.DOLLAR
-    NAMED_PLACEHOLDER_TOKEN = generator.ParameterPrefix.DOLLAR
+    PARAMETER_TOKEN = generator.BIND_DOLLAR
+    NAMED_PLACEHOLDER_TOKEN = generator.BIND_DOLLAR
     JOIN_HINTS = False
     SUPPORTS_MULTI_ARG_CHR = False
     TABLE_HINTS = False
@@ -3655,9 +3655,9 @@ class DuckDBGenerator(generator.Generator):
                 ]
             )
             # DuckDB rejects `__pad.v` inside HAVING and accepts `__pad['v']`.
-            value, length, pattern = (
+            value, length, pattern = [
                 exp.column("__pad")[exp.Literal.string(name)] for name in fields
-            )
+            ]
 
         size = exp.ByteLength(this=value)
         width = exp.ByteLength(this=pattern)

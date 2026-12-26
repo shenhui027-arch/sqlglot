@@ -239,7 +239,7 @@ class SingleStoreParser(MySQLParser):
         "USERS FOR GROUP": _show_parser("USERS FOR GROUP", target=True),
     }
 
-    SHOW_TRIE = new_trie(key.split(" ") for key in SHOW_PARSERS)
+    SHOW_TRIE = new_trie([key.split(" ") for key in SHOW_PARSERS])
 
     ALTER_PARSERS = {
         **MySQLParser.ALTER_PARSERS,

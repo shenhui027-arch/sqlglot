@@ -87,11 +87,24 @@ class TestBoundExpressions(unittest.TestCase):
         executor = PythonExecutor(env={"CUSTOM": lambda x: x + "!"})
         context = executor.context({table: Table([name], [("one",), ("two",)])})
         expression = exp.Anonymous(this="custom", expressions=[exp.column(name, table=table)])
-        with mock.patch.object(executor.generator, "generate", side_effect=AssertionError):
+        with mock.patch.object(executor, "generator", wraps=executor.generator) as generator:
             compiled = executor.generate(expression)
             self.assertEqual([ctx.eval(compiled) for _, ctx in context], ["one!", "two!"])
             literal = 'line 1\n"line 2"\\path'
             self.assertEqual(context.eval(executor.generate(exp.Literal.string(literal))), literal)
+
+            generator.generate.assert_not_called()
+
+    def test_range_reads_are_lazy_and_keep_the_selected_window(self):
+        table = Table(["v"], [(1,), (2,), (3,)])
+        reader = table.range_reader
+        reader.range = range(2)
+        values = reader["v"]
+        reader.range = range(1, 3)
+        self.assertEqual(next(values), 1)
+        table.rows[1] = (4,)
+        self.assertEqual(list(values), [4])
+        self.assertEqual(list(reader["v"]), [4, 3])
 
     def test_bound_scalar_semantics(self):
         executor = PythonExecutor()

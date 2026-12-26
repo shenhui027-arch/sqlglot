@@ -71,7 +71,8 @@ class StarRocksGenerator(MySQLGenerator):
     RENAME_TABLE_WITH_DB = False
 
     # StarRocks has no RENAME TABLE statement, only ALTER TABLE ... RENAME
-    renametable_sql = Generator.renametable_sql
+    def renametable_sql(self, expression: exp.RenameTable) -> str:
+        return Generator.renametable_sql(self, expression)
 
     ALTER_PARTITION_OPTIONS = (
         *MySQLGenerator.ALTER_PARTITION_OPTIONS,
